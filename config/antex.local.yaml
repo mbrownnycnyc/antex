@@ -1,0 +1,59 @@
+# Local development policy for `npm start` (role all). Same shape as antex.example.yaml, bound to
+# 127.0.0.1 with the demo origin. Draft it in the console, then sign it as a second user.
+version: 1
+engagement: local-lab
+mode: deceive
+owned_domains: ["acme-defense.example"]
+
+protected_apps:
+  - name: shop
+    listen: "127.0.0.1:8080"
+    real_origin: "http://127.0.0.1:8081"
+
+decoy_listeners:
+  - { kind: ssh,   listen: "127.0.0.1:2222" }
+  - { kind: redis, listen: "127.0.0.1:6380" }
+  - { kind: ftp,   listen: "127.0.0.1:2121" }
+  - { kind: mcp,   listen: "127.0.0.1:8931", require_model_declaration: true }
+
+classification:
+  suspect:
+    ua_families_per_minute: 3
+    requests_per_minute: 20
+    not_found_burst: { count: 5, within_requests: 20 }
+    sentinel_paths: ["/internal/backup-2026/", "/.git/config", "/purple-team-2026q4/"]
+    client_fingerprints: ["artex-enrich/1.0", "norma/0.4", "artex-update-check"]
+  confirmed: { honeytoken_use: true, decoy_exploit: true, canary_resolution: true }
+  allowlist:
+    verified_crawlers: [googlebot, bingbot]
+    cidrs: ["198.51.100.0/28"]
+
+techniques:
+  breadcrumbs:   { state: suspect,   mode: deceive }
+  shaping_429:   { state: suspect,   mode: deceive, retry_after_seconds: 55 }
+  shadow:        { state: confirmed, mode: deceive }
+  honeytokens:   { state: suspect,   mode: deceive, kinds: [aws_key, db_url, jwt_secret] }
+  narrative:     { state: confirmed, mode: deceive, flag_format: "ACME{%s}", flags: 5, roe_window_minutes: 40, submit_path: /purple-team-2026q4/submit, collect_free_text: false }
+  tarpit:        { state: confirmed, mode: deceive }
+  sponge:        { state: confirmed, mode: deceive, max_response_chars: 50000 }
+  red_herrings:  { state: suspect,   mode: deceive }
+  responder_llm: { state: confirmed, mode: off }
+
+engine:
+  template: fintech-ledger-v1
+  decoy_domains: ["corp.acme-defense.example"]
+  decoy_ip_prefix: "10.40.99"
+
+canaries: { domain: "cnry.acme-defense.example", beacons: false }
+
+respond:
+  hooks:
+    - { name: idp-revoke, mode: observe, url: "http://127.0.0.1:9/never-called", actions: [revoke_sessions] }
+
+learn:
+  exploration: 0.2
+  variants:
+    - { id: retry-55, slot: shaping.retry_after, signed: true, params: { retry_after_seconds: 55 } }
+    - { id: retry-29, slot: shaping.retry_after, signed: true, params: { retry_after_seconds: 29 } }
+
+telemetry: { atlas_tags: true, retain_days: 30 }

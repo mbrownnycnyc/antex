@@ -1,0 +1,23 @@
+@startuml d03-rollout
+!include obsidian.iuml
+title Rollout - {{ENGAGEMENT}}
+start
+:Deploy, wizard, second person signs;
+:observe: traffic through the edge;
+if (G2 same answers, G3 real addresses?) then (yes)
+  :{{BENIGN_DAYS}} days of real traffic;
+  if (G4 nobody benign is suspect?) then (yes)
+    :deceive;
+    if (G5 deceived, G6 off switch works?) then (yes)
+      :operate;
+    else (no)
+      :observe, fix;
+    endif
+  else (no)
+    :allowlist or threshold, sign again;
+  endif
+else (no)
+  :proxy roll-back line;
+endif
+stop
+@enduml

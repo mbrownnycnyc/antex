@@ -1,0 +1,64 @@
+/* First-run setup wizard. Mirrors ARTREKHA setup.css using ANTEX Obsidian Command tokens. */
+.sw-shell { min-height: 100vh; background: var(--bg-canvas); color: var(--text-primary); display: flex; flex-direction: column; }
+.sw-header { display: flex; align-items: center; justify-content: space-between; padding: 12px 20px; border-bottom: 1px solid var(--border-subtle); background: var(--bg-panel); }
+.sw-brand { display: flex; align-items: center; gap: 8px; font-family: var(--font-display); font-weight: 600; font-size: 15px; }
+.sw-body { flex: 1; display: grid; grid-template-columns: 240px 1fr; min-height: 0; }
+.sw-rail { border-right: 1px solid var(--border-subtle); padding: 20px 16px; background: var(--bg-panel); }
+.sw-stages { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; }
+.sw-stages li { display: flex; align-items: center; gap: 10px; padding: 7px 8px; border-radius: 6px; color: var(--text-muted); font-size: 13px; }
+.sw-stages li.current { background: var(--bg-elevated); color: var(--text-primary); }
+.sw-stages li.done { color: var(--text-secondary); }
+.sw-stage-num { width: 20px; height: 20px; border-radius: 50%; border: 1px solid var(--border-strong); display: inline-flex; align-items: center; justify-content: center; font-size: 11px; flex-shrink: 0; }
+.sw-stages li.current .sw-stage-num { border-color: var(--accent-primary); color: var(--accent-primary-soft); }
+.sw-rail-note { margin-top: 20px; font-size: 12px; color: var(--text-muted); line-height: 1.5; }
+.sw-main { padding: 24px; overflow: auto; min-width: 0; }
+.sw-card { background: var(--bg-panel); border: 1px solid var(--border-subtle); border-radius: 8px; padding: 20px; max-width: 880px; }
+.sw-card h2 { display: flex; align-items: center; gap: 8px; font-family: var(--font-display); font-size: 18px; margin: 0 0 8px; }
+.sw-card p { color: var(--text-secondary); margin: 0 0 16px; line-height: 1.5; }
+.sw-field { display: flex; flex-direction: column; gap: 4px; margin-bottom: 14px; }
+.sw-label { font-size: 12px; font-weight: 600; color: var(--text-secondary); }
+.sw-hint { font-size: 11px; color: var(--text-muted); }
+.sw-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 0 16px; }
+.sw-check { display: flex; align-items: center; gap: 8px; font-size: 13px; color: var(--text-secondary); margin: 4px 0 14px; grid-column: 1 / -1; cursor: pointer; }
+.sw-actions { display: flex; align-items: center; gap: 10px; margin-top: 16px; flex-wrap: wrap; }
+.sw-errors { display: flex; gap: 8px; align-items: flex-start; border: 1px solid var(--accent-red); background: rgba(239, 68, 68, 0.08); color: var(--accent-red-bright); border-radius: 6px; padding: 10px 12px; margin-bottom: 16px; max-width: 880px; font-size: 13px; }
+.sw-errors ul { margin: 0; padding-left: 16px; }
+.sw-block { margin-top: 12px; }
+.sw-block-title { display: flex; align-items: center; gap: 6px; font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--text-muted); margin-bottom: 6px; }
+.sw-block pre { margin: 0; background: var(--bg-code); border: 1px solid var(--border-subtle); border-radius: 6px; padding: 8px 10px; font-family: var(--font-mono); font-size: 12px; white-space: pre-wrap; word-break: break-all; color: var(--text-primary); }
+.sw-panel { background: var(--bg-elevated); border: 1px solid var(--border-subtle); border-radius: 6px; padding: 12px 14px; margin-bottom: 14px; }
+.sw-rules { margin: 8px 0 0; padding-left: 18px; font-size: 12.5px; color: var(--text-secondary); line-height: 1.5; }
+.sw-row { display: grid; grid-template-columns: 24px 80px 1fr 110px; gap: 10px; align-items: center; margin-bottom: 10px; }
+.sw-yaml { max-height: 340px; overflow: auto; white-space: pre !important; word-break: normal !important; }
+.sw-hash { font-family: var(--font-mono); font-size: 11px; word-break: break-all; color: var(--text-muted); margin-top: 8px; }
+.sw-hero { display: flex; justify-content: center; margin: 4px 0 18px; opacity: 0.95; }
+@media (max-width: 860px) {
+  .sw-body { grid-template-columns: 1fr; }
+  .sw-rail { display: none; }
+  .sw-main { padding: 16px; }
+}
+@media (max-width: 600px) {
+  .sw-hero svg { width: 120px; height: auto; }
+  .sw-row { grid-template-columns: 24px 72px 1fr; }
+  .sw-row .sw-host { display: none; }
+}
+
+/* Policy wizard inside the console (System > Policy > New policy): the setup wizard's pieces in a page. */
+.pw-layout { display: grid; grid-template-columns: 220px 1fr; gap: 16px; align-items: start; }
+.pw-layout > div { min-width: 0; }
+.pw-layout .sw-card { max-width: none; min-width: 0; }
+.pw-rail { background: var(--bg-panel); border: 1px solid var(--border-subtle); border-radius: 8px; padding: 14px 12px; position: sticky; top: 12px; }
+.pw-table { width: 100%; border-collapse: collapse; font-size: 13px; }
+.pw-table th { text-align: left; font-size: 11px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--text-muted); font-weight: 600; padding: 4px 6px; }
+.pw-table td { padding: 4px 6px; border-top: 1px solid var(--border-subtle); vertical-align: middle; }
+.pw-table .input, .pw-table select { width: 100%; }
+.pw-inline { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.diff { margin: 0; background: var(--bg-code); border: 1px solid var(--border-subtle); border-radius: 6px; padding: 6px 0; font-family: var(--font-mono); font-size: 12px; max-height: 340px; overflow: auto; }
+.diff div { padding: 0 10px; white-space: pre; }
+.diff .add { background: rgba(16, 185, 129, 0.12); color: var(--accent-emerald-bright, #6ee7b7); }
+.diff .del { background: rgba(239, 68, 68, 0.12); color: var(--accent-red-bright); }
+.diff .gap { color: var(--text-muted); }
+@media (max-width: 860px) {
+  .pw-layout { grid-template-columns: 1fr; }
+  .pw-rail { display: none; }
+}

@@ -1,0 +1,144 @@
+# ANTEX on a Synology NAS (DSM 7.2, Container Manager > Project). See README.md in this folder.
+# One image, four roles. No secrets to set: the control role generates them into the data root on
+# first start and the other roles read them from the same (read-only) mount.
+# The console shows the setup wizard on first run; the setup token is printed in the control log.
+#
+# TLS: the control console serves HTTPS by DEFAULT (self-signed cert generated on first start into
+# <data>/tls, valid for localhost/127.0.0.1 and the "control" service name). The engine/edge/decoys
+# reach it over https and trust that cert from the shared read-only volume (NODE_EXTRA_CA_CERTS).
+# Browsers warn once about the self-signed cert; see README section 5 to use a DSM/real certificate
+# (ANTEX_TLS_CERT/KEY) or a reverse proxy instead, or ANTEX_TLS_DISABLE=1 for plain HTTP.
+name: antex
+
+x-antex: &antex
+  image: antex:${ANTEX_VERSION:-0.2}
+  build:
+    context: ../..
+    dockerfile: deploy/Dockerfile
+  restart: unless-stopped
+  # Must own the data root on the NAS (README: chown). 1000 = the image's "node" user.
+  user: "${ANTEX_UID:-1000}:${ANTEX_GID:-1000}"
+  read_only: true
+  tmpfs: ["/tmp"]
+  security_opt: ["no-new-privileges:true"]
+  cap_drop: ["ALL"]
+  logging:
+    driver: json-file
+    options: { max-size: "10m", max-file: "5" }
+
+services:
+  control:
+    <<: *antex
+    command: ["control"]
+    environment:
+      ANTEX_CONTROL_LISTEN: "0.0.0.0:8950"
+      # Network self-awareness (Surfaces > Decoys > Reachable at): the LAN address of this NAS, and this
+      # service's inside:host port publications (keep them in step with `ports:` below).
+      ANTEX_ADVERTISE_HOST: "${ANTEX_ADVERTISE_HOST:-}"
+      ANTEX_PORT_MAP: "8950:${ANTEX_CONSOLE_PORT:-8950}"
+      # HTTPS by default: a self-signed cert is generated on first start. ANTEX_TLS_SAN must keep
+      # DNS:control (the split roles verify the console by that name); add your NAS name/IP too, e.g.
+      # ANTEX_TLS_SAN=DNS:control,DNS:nas.example.lan,IP:192.0.2.130 in .env to silence the browser name warning.
+      ANTEX_TLS_SAN: "${ANTEX_TLS_SAN:-DNS:control}"
+      # Bring your own certificate instead (overrides the auto-generated one): uncomment these two and the
+      # /certs mount below. Both set -> the console serves HTTPS with it; the key must be readable by ANTEX_UID:GID.
+      # ANTEX_TLS_CERT: "/certs/fullchain.pem"
+      # ANTEX_TLS_KEY: "/certs/privkey.pem"
+      # Plain HTTP instead (e.g. behind a DSM reverse proxy): set ANTEX_TLS_DISABLE=1 here AND change the
+      # engine/edge/decoys ANTEX_CONTROL_URL back to http:// (and drop their NODE_EXTRA_CA_CERTS).
+      # ANTEX_TLS_DISABLE: "1"
+    volumes:
+      - "${ANTEX_DATA_ROOT:-/volume1/docker/antex/data}:/data"
+      # Native HTTPS (optional): uncomment this mount and the two ANTEX_TLS_* lines above; see README section 5.
+      # - "${ANTEX_CERTS_DIR:-/volume1/docker/antex/certs}:/certs:ro"
+    ports:
+      - "${ANTEX_CONSOLE_PORT:-8950}:8950"      # console + API (LAN only; never expose to the internet)
+    healthcheck:
+      test: ["CMD", "node", "platform/src/healthcheck.ts", "http://127.0.0.1:8950/api/health"]
+      interval: 30s
+      timeout: 6s
+      retries: 3
+      start_period: 40s
+
+  engine:
+    <<: *antex
+    command: ["engine"]
+    environment:
+      # Control console is HTTPS by default; trust its cert from the shared (read-only) data volume.
+      ANTEX_CONTROL_URL: "https://control:8950"
+      NODE_EXTRA_CA_CERTS: "/data/tls/console.crt"
+      ANTEX_ENGINE_LISTEN: "0.0.0.0:8944"
+      ANTEX_ADVERTISE_HOST: "${ANTEX_ADVERTISE_HOST:-}"
+    volumes:
+      - "${ANTEX_DATA_ROOT:-/volume1/docker/antex/data}:/data:ro"
+    depends_on:
+      control: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD", "node", "platform/src/healthcheck.ts", "http://127.0.0.1:8944/healthz"]
+      interval: 30s
+      timeout: 6s
+      retries: 3
+      start_period: 60s
+
+  edge:
+    <<: *antex
+    command: ["edge"]
+    environment:
+      # Control console is HTTPS by default (trusted from the shared volume); the engine stays plain HTTP.
+      ANTEX_CONTROL_URL: "https://control:8950"
+      NODE_EXTRA_CA_CERTS: "/data/tls/console.crt"
+      ANTEX_ENGINE_URL: "http://engine:8944"
+      ANTEX_ADVERTISE_HOST: "${ANTEX_ADVERTISE_HOST:-}"
+      ANTEX_PORT_MAP: "8080:${ANTEX_EDGE_PORT:-8088}"
+    volumes:
+      - "${ANTEX_DATA_ROOT:-/volume1/docker/antex/data}:/data:ro"
+    ports:
+      - "${ANTEX_EDGE_PORT:-8088}:8080"         # the wizard's edge listen address must be 0.0.0.0:8080
+    depends_on:
+      control: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD", "node", "platform/src/healthcheck.ts", "alive"]
+      interval: 30s
+      timeout: 6s
+      retries: 3
+      start_period: 60s
+
+  decoys:
+    <<: *antex
+    command: ["decoys"]
+    environment:
+      # Control console is HTTPS by default (trusted from the shared volume); the engine stays plain HTTP.
+      ANTEX_CONTROL_URL: "https://control:8950"
+      NODE_EXTRA_CA_CERTS: "/data/tls/console.crt"
+      ANTEX_ENGINE_URL: "http://engine:8944"      # every answer an attacker gets from a decoy comes from the engine
+      ANTEX_ADVERTISE_HOST: "${ANTEX_ADVERTISE_HOST:-}"
+      ANTEX_PORT_MAP: "6379:${ANTEX_DECOY_REDIS_PORT:-6379},2121:${ANTEX_DECOY_FTP_PORT:-2121},2222:${ANTEX_DECOY_SSH_PORT:-2222},8931:${ANTEX_DECOY_MCP_PORT:-8931},1445:${ANTEX_DECOY_SMB_PORT:-1445},3389:${ANTEX_DECOY_RDP_PORT:-3389},1433:${ANTEX_DECOY_MSSQL_PORT:-1433},5432:${ANTEX_DECOY_POSTGRES_PORT:-5432},3306:${ANTEX_DECOY_MYSQL_PORT:-3306},9200:${ANTEX_DECOY_ELASTIC_PORT:-9200},9000:${ANTEX_DECOY_S3_PORT:-9000},2375:${ANTEX_DECOY_DOCKER_PORT:-2375},8082:${ANTEX_DECOY_HTTP_PORT:-8082},8083:${ANTEX_DECOY_JENKINS_PORT:-8083},8084:${ANTEX_DECOY_TOMCAT_PORT:-8084},7860:${ANTEX_DECOY_LANGFLOW_PORT:-7860}"
+    volumes:
+      - "${ANTEX_DATA_ROOT:-/volume1/docker/antex/data}:/data:ro"
+    # Container ports are the wizard defaults for every decoy kind. Delete the lines of services you do not
+    # enable: a published port with nothing behind it answers and then drops, which scanners notice.
+    ports:
+      - "${ANTEX_DECOY_REDIS_PORT:-6379}:6379"
+      - "${ANTEX_DECOY_FTP_PORT:-2121}:2121"
+      - "${ANTEX_DECOY_SSH_PORT:-2222}:2222"
+      - "${ANTEX_DECOY_MCP_PORT:-8931}:8931"
+      - "${ANTEX_DECOY_SMB_PORT:-1445}:1445"
+      - "${ANTEX_DECOY_RDP_PORT:-3389}:3389"
+      - "${ANTEX_DECOY_MSSQL_PORT:-1433}:1433"
+      - "${ANTEX_DECOY_POSTGRES_PORT:-5432}:5432"
+      - "${ANTEX_DECOY_MYSQL_PORT:-3306}:3306"
+      - "${ANTEX_DECOY_ELASTIC_PORT:-9200}:9200"
+      - "${ANTEX_DECOY_S3_PORT:-9000}:9000"
+      - "${ANTEX_DECOY_DOCKER_PORT:-2375}:2375"
+      - "${ANTEX_DECOY_HTTP_PORT:-8082}:8082"
+      - "${ANTEX_DECOY_JENKINS_PORT:-8083}:8083"
+      - "${ANTEX_DECOY_TOMCAT_PORT:-8084}:8084"
+      - "${ANTEX_DECOY_LANGFLOW_PORT:-7860}:7860"
+    depends_on:
+      control: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD", "node", "platform/src/healthcheck.ts", "alive"]
+      interval: 30s
+      timeout: 6s
+      retries: 3
+      start_period: 60s

@@ -1,0 +1,52 @@
+goal,approach,activity_id,activity,coverage,mechanism
+Expose,Collect,EAC0001,API Monitoring,full,"decoy listeners and shadow log every API call, including the MCP decoy"
+Expose,Collect,EAC0002,Network Monitoring,full,"antex-edge logs every request: tempo, client mix, TLS fingerprint"
+Expose,Collect,EAC0014,Software Manipulation,full,"edge/shadow alter outputs: breadcrumbs, 429 shaping, contradiction, sponge"
+Expose,Collect,EAC0003,System Activity Monitoring,full,"one audit record per emulated action (exec, file) with a rule key; container audit reports stray processes"
+Expose,Detect,EAC0005,Lures,full,"breadcrumbs, sentinel paths, honeytokens, tarpit lures"
+Expose,Detect,EAC0013,Malware Detonation,partial,payloads captured byte for byte and handed to the operator sandbox when one is configured; ANTEX detonates nothing
+Expose,Detect,EAC0004,Network Analysis,full,"classifier and telemetry analysis (D1-D6), ECS + ATLAS tags to SIEM"
+Expose,Detect,EAC0023,Introduced Vulnerabilities,full,decoy vulnerabilities that work only on the shadow
+Affect,Prevent,EAC0019,Baseline,full,"per-attacker seeded shadow, reset to baseline between engagements"
+Affect,Prevent,EAC0017,Hardware Manipulation,n/a,no hardware on web/API attack surfaces
+Affect,Prevent,EAC0020,Isolation,full,shadow network isolation; real app untouched; RoE
+Affect,Prevent,EAC0016,Network Manipulation,full,"429 shaping, slow drip, edge blocks via antex-respond"
+Affect,Prevent,EAC0018,Security Controls,full,antex-respond revokes sessions and blocks; shadow controls loosened on purpose
+Affect,Direct,EAC0005,Lures,full,"breadcrumbs, sentinel paths, honeytokens, tarpit lures"
+Affect,Direct,EAC0013,Malware Detonation,partial,payloads captured byte for byte and handed to the operator sandbox when one is configured; ANTEX detonates nothing
+Affect,Direct,EAC0009,Email Manipulation,full,reset-mail sink: reset links land in decoy mailboxes with canary tokens; nothing is sent
+Affect,Direct,EAC0021,Attack Vector Migration,full,edge migrates confirmed attackers to the shadow transparently
+Affect,Direct,EAC0016,Network Manipulation,full,"429 shaping, slow drip, edge blocks via antex-respond"
+Affect,Direct,EAC0010,Peripheral Management,n/a,no physical peripherals on web/API attack surfaces
+Affect,Direct,EAC0018,Security Controls,full,antex-respond revokes sessions and blocks; shadow controls loosened on purpose
+Affect,Direct,EAC0014,Software Manipulation,full,"edge/shadow alter outputs: breadcrumbs, 429 shaping, contradiction, sponge"
+Affect,Direct,EAC0023,Introduced Vulnerabilities,full,decoy vulnerabilities that work only on the shadow
+Affect,Disrupt,EAC0005,Lures,full,"breadcrumbs, sentinel paths, honeytokens, tarpit lures"
+Affect,Disrupt,EAC0020,Isolation,full,shadow network isolation; real app untouched; RoE
+Affect,Disrupt,EAC0016,Network Manipulation,full,"429 shaping, slow drip, edge blocks via antex-respond"
+Affect,Disrupt,EAC0014,Software Manipulation,full,"edge/shadow alter outputs: breadcrumbs, 429 shaping, contradiction, sponge"
+Elicit,Reassure,EAC0006,Application Diversity,partial,shadow cloned from the real app plus a few listener types
+Elicit,Reassure,EAC0022,Artifact Diversity,full,"seeded filesystem, database, accounts and logs (realism checklist)"
+Elicit,Reassure,EAC0008,Burn-In,full,"activity generator: backdated logs, logins, histories and mail that keep growing"
+Elicit,Reassure,EAC0009,Email Manipulation,full,reset-mail sink: reset links land in decoy mailboxes with canary tokens; nothing is sent
+Elicit,Reassure,EAC0015,Information Manipulation,full,"flag-trail narrative, RoE-expiry and exercise-complete pages"
+Elicit,Reassure,EAC0007,Network Diversity,partial,decoy listeners across protocols; more variety planned
+Elicit,Reassure,EAC0010,Peripheral Management,n/a,no physical peripherals on web/API attack surfaces
+Elicit,Reassure,EAC0011,Pocket Litter,full,"decoy source, configs, READMEs, exercise documents"
+Elicit,Motivate,EAC0006,Application Diversity,partial,shadow cloned from the real app plus a few listener types
+Elicit,Motivate,EAC0022,Artifact Diversity,full,"seeded filesystem, database, accounts and logs (realism checklist)"
+Elicit,Motivate,EAC0013,Malware Detonation,partial,payloads captured byte for byte and handed to the operator sandbox when one is configured; ANTEX detonates nothing
+Elicit,Motivate,EAC0015,Information Manipulation,full,"flag-trail narrative, RoE-expiry and exercise-complete pages"
+Elicit,Motivate,EAC0012,Personas,full,"explicit cast (people, roles, hours) shared by passwd, logins, mail and histories"
+Elicit,Motivate,EAC0007,Network Diversity,partial,decoy listeners across protocols; more variety planned
+Elicit,Motivate,EAC0023,Introduced Vulnerabilities,full,decoy vulnerabilities that work only on the shadow
+Prepare,Plan,SAC0004,Cyber Threat Intelligence,full,"attacker profiles plus external CTI (Elastic, Gambit, NorForge indicators)"
+Prepare,Plan,SAC0012,Engagement Environment,full,range and shadow design; lab calibration environment
+Prepare,Plan,SAC0005,Gating Criteria,full,"gates: BFP = 0, primary leakage, RoE, kill switch"
+Prepare,Plan,SAC0001,Operational Objective,full,Operational Objective weights (Expose/Affect/Elicit) in the signed policy
+Prepare,Plan,SAC0002,Persona Creation,full,cast written in engine.json or derived from the deployment secret
+Prepare,Plan,SAC0003,Storyboarding,full,"narrative engine storylines (flag trail, RoE expiry)"
+Prepare,Plan,SAC0009,Threat Model,full,LLM-attacker threat model mapped to MITRE ATLAS
+Understand,Analyze,SAC0006,After-Action Review,full,per-engagement scorecard and weekly after-action review
+Understand,Analyze,SAC0004,Cyber Threat Intelligence,full,"attacker profiles plus external CTI (Elastic, Gambit, NorForge indicators)"
+Understand,Analyze,SAC0009,Threat Model,full,LLM-attacker threat model mapped to MITRE ATLAS

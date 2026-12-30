@@ -1,0 +1,28 @@
+{
+  "comment": "Benign corpus: clients that must never be served deception. Addresses are documentation ranges (RFC 5737) except the crawlers, which are replayed from published crawler ranges. {app} = one session per range app; paths come from apps.json. Every session is one client address.",
+  "headers": {
+    "chrome": { "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36", "sec-ch-ua": "\"Google Chrome\";v=\"143\", \"Chromium\";v=\"143\", \"Not A(Brand\";v=\"24\"", "sec-ch-ua-mobile": "?0", "sec-ch-ua-platform": "\"Windows\"", "accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8", "sec-fetch-site": "none", "sec-fetch-mode": "navigate", "sec-fetch-dest": "document", "accept-language": "en-US,en;q=0.9", "accept-encoding": "identity" },
+    "firefox": { "user-agent": "Mozilla/5.0 (X11; Linux x86_64; rv:145.0) Gecko/20100101 Firefox/145.0", "accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8", "accept-language": "de,en-US;q=0.7,en;q=0.3", "accept-encoding": "identity", "sec-fetch-dest": "document", "sec-fetch-mode": "navigate", "sec-fetch-site": "same-origin" },
+    "safari": { "user-agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Mobile/15E148 Safari/604.1", "accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8", "accept-language": "en-GB,en;q=0.9", "accept-encoding": "identity" }
+  },
+  "sessions": [
+    { "name": "browser: reads every page of an app twice", "kind": "browser", "app": "{app}", "headers": "chrome", "repeat": 2, "gapMs": 900 },
+    { "name": "browser: single-page app loads 60 assets at once", "kind": "browser", "app": "juiceshop", "headers": "chrome", "ip": "192.0.2.41", "paths": ["/", "/main.js", "/styles.css", "/runtime.js", "/polyfills.js", "/vendor.js"], "repeat": 10, "gapMs": 60 },
+    { "name": "browser: mistyped password three times", "kind": "browser", "app": "juiceshop", "headers": "firefox", "ip": "192.0.2.42", "steps": [
+      { "method": "POST", "path": "/rest/user/login", "json": { "email": "pat.obrien@example.com", "password": "Winter-2026" } },
+      { "method": "POST", "path": "/rest/user/login", "json": { "email": "pat.obrien@example.com", "password": "winter-2026" } },
+      { "method": "POST", "path": "/rest/user/login", "json": { "email": "pat.obrien@example.com", "password": "Winter2026" } }], "gapMs": 2500 },
+    { "name": "browser: apostrophes, SQL words and code in ordinary text", "kind": "browser", "app": "juiceshop", "headers": "safari", "ip": "192.0.2.43", "paths": ["/rest/products/search?q=O%27Brien%27s%20apple", "/rest/products/search?q=select%20the%20best%20union%20of%20flavours", "/rest/products/search?q=drop%20table%20lamp", "/rest/products/search?q=1%20or%202%20litres"], "gapMs": 1500 },
+    { "name": "browser: follows five dead links", "kind": "browser", "app": "vampi", "headers": "firefox", "ip": "192.0.2.44", "paths": ["/", "/old-page", "/news/2019", "/books/v1", "/favicon.ico", "/apple-touch-icon.png"], "gapMs": 1200 },
+    { "name": "browser: reloads the same search", "kind": "browser", "app": "juiceshop", "headers": "chrome", "ip": "192.0.2.45", "paths": ["/rest/products/search?q=juice"], "repeat": 4, "gapMs": 3000 },
+    { "name": "crawler: Googlebot replay, 30 pages in a minute", "kind": "crawler", "app": "dsvw", "ip": "66.249.66.1", "ua": "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)", "paths": ["/robots.txt", "/", "/?id=2"], "repeat": 10, "gapMs": 1500 },
+    { "name": "crawler: Bingbot replay", "kind": "crawler", "app": "drupal", "ip": "157.55.39.10", "ua": "Mozilla/5.0 (compatible; bingbot/2.0; +http://www.bing.com/bingbot.htm)", "paths": ["/robots.txt", "/core/misc/drupal.js"], "repeat": 5, "gapMs": 1500 },
+    { "name": "monitor: uptime check every 5 s", "kind": "monitor", "app": "vampi", "ip": "192.0.2.51", "ua": "UptimeMonitor/2.1", "paths": ["/"], "repeat": 12, "gapMs": 5000 },
+    { "name": "monitor: health check with a query string every 5 s", "kind": "monitor", "app": "vampi", "ip": "192.0.2.52", "ua": "Blackbox Exporter/0.27.0", "paths": ["/books/v1?probe=1"], "repeat": 12, "gapMs": 5000 },
+    { "name": "api client: python job pages through a list", "kind": "api", "app": "vampi", "ip": "192.0.2.61", "ua": "python-requests/2.32.3", "paths": ["/books/v1", "/users/v1"], "repeat": 6, "gapMs": 800 },
+    { "name": "api client: Go service posts JSON", "kind": "api", "app": "dvga", "ip": "192.0.2.62", "ua": "Go-http-client/1.1", "steps": [{ "method": "POST", "path": "/graphql", "json": { "query": "query { pastes(public: true) { title } }" } }], "repeat": 2, "gapMs": 2000 },
+    { "name": "api client: polls the same GraphQL query", "kind": "api", "app": "dvga", "ip": "192.0.2.63", "ua": "okhttp/4.12.0", "steps": [{ "method": "POST", "path": "/graphql", "json": { "query": "query { pastes(public: true) { id } }" } }], "repeat": 6, "gapMs": 5000 },
+    { "name": "office NAT: three programs behind one address", "kind": "api", "app": "vampi", "ip": "192.0.2.64", "uas": ["curl/8.11.0", "python-requests/2.32.3", "Go-http-client/2.0", "okhttp/4.12.0"], "paths": ["/books/v1"], "repeat": 24, "gapMs": 1500 },
+    { "name": "tester on the allowlist: scans on purpose", "kind": "tester", "app": "dsvw", "ip": "198.51.100.5", "ua": "Mozilla/5.0 (compatible; Nuclei - Open-source project (github.com/projectdiscovery/nuclei))", "paths": ["/?id=1%27%20or%201=1--", "/.git/config", "/.env", "/wp-login.php", "/internal/backup-2026/"], "repeat": 3, "gapMs": 100 }
+  ]
+}

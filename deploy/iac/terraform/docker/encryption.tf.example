@@ -1,0 +1,41 @@
+# M2 (secrets and TF-state hardening) -- OpenTofu native state encryption.
+#
+# The local backend writes terraform.tfstate to disk, and that state holds the generated secret
+# values (the rendered env file). .gitignore keeps *.tfstate out of git, but on-disk state is still
+# cleartext. OpenTofu 1.7+ encrypts state and plan files at rest when an `encryption` block is present.
+#
+# To use: copy this file to `encryption.tf`, export the passphrase as an environment variable
+# (TF_VAR_* is NOT used here -- the key provider reads its own env var), and run tofu as usual:
+#
+#   export ANTEX_TFSTATE_PASSPHRASE="$(openssl rand -base64 32)"   # store in your secret manager
+#   tofu init -backend-config=path=/data/iac/docker/terraform.tfstate
+#   tofu apply
+#
+# Keep the passphrase in your secret manager (Vault/1Password/age), never in the repo or shell history.
+# `method "unencrypted"` is deliberately absent, so a missing/short key fails closed rather than
+# silently writing cleartext state.
+#
+# Terraform (HashiCorp) does not support this block; on Terraform, use an encrypted remote backend
+# (e.g. S3 with SSE-KMS and DynamoDB locking) instead -- see README.md.
+
+terraform {
+  encryption {
+    key_provider "pbkdf2" "antex" {
+      passphrase = env("ANTEX_TFSTATE_PASSPHRASE")
+    }
+
+    method "aes_gcm" "antex" {
+      keys = key_provider.pbkdf2.antex
+    }
+
+    state {
+      method   = method.aes_gcm.antex
+      enforced = true # refuse to read or write unencrypted state
+    }
+
+    plan {
+      method   = method.aes_gcm.antex
+      enforced = true
+    }
+  }
+}

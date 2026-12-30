@@ -1,0 +1,96 @@
+# ---------------------------------------------------------------------------------------------
+# Secrets: never commit. Templates (*.example, *-example.yaml) stay tracked.
+# ---------------------------------------------------------------------------------------------
+.env
+.env.*
+!.env.example
+!**/.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+*.keystore
+*.age
+id_rsa*
+id_ed25519*
+*.kubeconfig
+kubeconfig
+credentials.json
+secrets.json
+secrets/
+setup-token
+*.tfvars
+*.tfvars.json
+!*.tfvars.example
+.npmrc
+.pypirc
+.netrc
+.claude/settings.local.json
+
+# ---------------------------------------------------------------------------------------------
+# Production / lab data and state (lives on the NAS data root, backed up there, not in git)
+# ---------------------------------------------------------------------------------------------
+data/
+.dev-data/
+*.bak-*/
+backups/
+fleet-repo/
+tfstate/
+*.tfstate
+*.tfstate.*
+*.tfplan
+crash.log
+*.sqlite
+*.sqlite3
+*.db
+*.db-journal
+*.dump
+*.sql.gz
+*.log
+logs/
+*.pid
+
+# ---------------------------------------------------------------------------------------------
+# Toolchains, build output, caches
+# ---------------------------------------------------------------------------------------------
+.venv/
+venv/
+node_modules/
+dist/
+*.tsbuildinfo
+.vite/
+.cache/
+coverage/
+.nyc_output/
+.eslintcache
+playwright-report/
+test-results/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.terraform/
+# .terraform.lock.hcl stays tracked (pins provider checksums)
+
+# ---------------------------------------------------------------------------------------------
+# Editors / OS
+# ---------------------------------------------------------------------------------------------
+.vscode/*
+!.vscode/extensions.json
+.idea/
+*.swp
+*~
+.DS_Store
+Thumbs.db
+desktop.ini
+# ---------------------------------------------------------------------------------------------
+# ANTEX specific
+# ---------------------------------------------------------------------------------------------
+deploy/synology/.env
+deploy/.env
+# per-operator policy overrides (antex.local.yaml is the tracked lab policy)
+config/*.private.yaml
+# rendered compose + env files from the Terraform docker module (contain secrets)
+deploy/iac/terraform/**/generated/

@@ -1,0 +1,27 @@
+{
+  "name": "antex",
+  "version": "0.2.0",
+  "private": true,
+  "description": "ANTEX deception platform against LLM-driven attack harnesses: edge, shadow engine, narrative, tarpit, sponge, decoy listeners, respond, learn, control plane and console",
+  "type": "module",
+  "engines": {
+    "node": ">=23.6"
+  },
+  "workspaces": [
+    "web"
+  ],
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json && tsc -p engine/tsconfig.json && npm --workspace=web run typecheck",
+    "test": "node --test \"platform/test/*.test.ts\" \"engine/test/*.test.ts\"",
+    "build": "npm --workspace=web run build",
+    "start": "node platform/src/main.ts all",
+    "dev:web": "npm --workspace=web run dev"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "typescript": "^5.9.0"
+  },
+  "dependencies": {
+    "ssh2": "1.16.0"
+  }
+}

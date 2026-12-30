@@ -1,0 +1,24 @@
+@startuml d01-topology
+!pragma layout smetana
+!include obsidian.iuml
+' Template: replace every {{...}}; add or remove components to match the real topology.
+title ANTEX - {{ENGAGEMENT}}
+
+component "Clients" as cl
+component "{{PROXY}}" as fw #2a2110;line:F59E0B
+component "ANTEX edge\n{{EDGE_ADDRESS}}" as edge #16294a;line:3B82F6
+component "Application\n{{APPLICATION}}" as app #10261a;line:10B981
+component "ANTEX engine\n{{ENGINE_ADDRESS}}" as eng #16294a;line:3B82F6
+component "ANTEX decoys\n{{DECOY_ADDRESS}}" as dec #16294a;line:3B82F6
+component "ANTEX console\n{{CONSOLE_URL}}" as ctl #16294a;line:3B82F6
+
+cl -right-> fw
+fw -right-> edge
+edge -right-> app : normal
+edge -down-> eng : suspect, confirmed
+cl -down-> dec : decoy ports
+dec -right-> eng
+edge ..> ctl : policy, events
+dec ..> ctl
+eng ..> ctl
+@enduml

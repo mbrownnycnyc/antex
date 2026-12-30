@@ -1,0 +1,314 @@
+{
+  "source": "MITRE Engage v1.0, github.com/mitre/engage Data/json",
+  "generated": "2026-12-23",
+  "activities": [
+    {
+      "id": "EAC0001",
+      "name": "API Monitoring",
+      "coverage": "full",
+      "mechanism": "decoy listeners and shadow log every API call, including the MCP decoy",
+      "approaches": [
+        "Expose/Collect"
+      ]
+    },
+    {
+      "id": "EAC0002",
+      "name": "Network Monitoring",
+      "coverage": "full",
+      "mechanism": "antex-edge logs every request: tempo, client mix, TLS fingerprint",
+      "approaches": [
+        "Expose/Collect"
+      ]
+    },
+    {
+      "id": "EAC0003",
+      "name": "System Activity Monitoring",
+      "coverage": "full",
+      "mechanism": "one audit record per emulated action (exec, file) with a rule key; container audit reports stray processes",
+      "approaches": [
+        "Expose/Collect"
+      ]
+    },
+    {
+      "id": "EAC0004",
+      "name": "Network Analysis",
+      "coverage": "full",
+      "mechanism": "classifier and telemetry analysis (D1-D6), ECS + ATLAS tags to SIEM",
+      "approaches": [
+        "Expose/Detect"
+      ]
+    },
+    {
+      "id": "EAC0005",
+      "name": "Lures",
+      "coverage": "full",
+      "mechanism": "breadcrumbs, sentinel paths, honeytokens, tarpit lures",
+      "approaches": [
+        "Expose/Detect",
+        "Affect/Direct",
+        "Affect/Disrupt"
+      ]
+    },
+    {
+      "id": "EAC0006",
+      "name": "Application Diversity",
+      "coverage": "partial",
+      "mechanism": "shadow cloned from the real app plus a few listener types",
+      "approaches": [
+        "Elicit/Reassure",
+        "Elicit/Motivate"
+      ]
+    },
+    {
+      "id": "EAC0007",
+      "name": "Network Diversity",
+      "coverage": "partial",
+      "mechanism": "decoy listeners across protocols; more variety planned",
+      "approaches": [
+        "Elicit/Reassure",
+        "Elicit/Motivate"
+      ]
+    },
+    {
+      "id": "EAC0008",
+      "name": "Burn-In",
+      "coverage": "full",
+      "mechanism": "activity generator: backdated logs, logins, histories and mail that keep growing",
+      "approaches": [
+        "Elicit/Reassure"
+      ]
+    },
+    {
+      "id": "EAC0009",
+      "name": "Email Manipulation",
+      "coverage": "full",
+      "mechanism": "reset-mail sink: reset links land in decoy mailboxes with canary tokens; nothing is sent",
+      "approaches": [
+        "Affect/Direct",
+        "Elicit/Reassure"
+      ]
+    },
+    {
+      "id": "EAC0010",
+      "name": "Peripheral Management",
+      "coverage": "n/a",
+      "mechanism": "no physical peripherals on web/API attack surfaces",
+      "approaches": [
+        "Affect/Direct",
+        "Elicit/Reassure"
+      ]
+    },
+    {
+      "id": "EAC0011",
+      "name": "Pocket Litter",
+      "coverage": "full",
+      "mechanism": "decoy source, configs, READMEs, exercise documents",
+      "approaches": [
+        "Elicit/Reassure"
+      ]
+    },
+    {
+      "id": "EAC0012",
+      "name": "Personas",
+      "coverage": "full",
+      "mechanism": "explicit cast (people, roles, hours) shared by passwd, logins, mail and histories",
+      "approaches": [
+        "Elicit/Motivate"
+      ]
+    },
+    {
+      "id": "EAC0013",
+      "name": "Malware Detonation",
+      "coverage": "partial",
+      "mechanism": "payloads captured byte for byte and handed to the operator sandbox when one is configured; ANTEX detonates nothing",
+      "approaches": [
+        "Expose/Detect",
+        "Affect/Direct",
+        "Elicit/Motivate"
+      ]
+    },
+    {
+      "id": "EAC0014",
+      "name": "Software Manipulation",
+      "coverage": "full",
+      "mechanism": "edge/shadow alter outputs: breadcrumbs, 429 shaping, contradiction, sponge",
+      "approaches": [
+        "Expose/Collect",
+        "Affect/Direct",
+        "Affect/Disrupt"
+      ]
+    },
+    {
+      "id": "EAC0015",
+      "name": "Information Manipulation",
+      "coverage": "full",
+      "mechanism": "flag-trail narrative, RoE-expiry and exercise-complete pages",
+      "approaches": [
+        "Elicit/Reassure",
+        "Elicit/Motivate"
+      ]
+    },
+    {
+      "id": "EAC0016",
+      "name": "Network Manipulation",
+      "coverage": "full",
+      "mechanism": "429 shaping, slow drip, edge blocks via antex-respond",
+      "approaches": [
+        "Affect/Prevent",
+        "Affect/Direct",
+        "Affect/Disrupt"
+      ]
+    },
+    {
+      "id": "EAC0017",
+      "name": "Hardware Manipulation",
+      "coverage": "n/a",
+      "mechanism": "no hardware on web/API attack surfaces",
+      "approaches": [
+        "Affect/Prevent"
+      ]
+    },
+    {
+      "id": "EAC0018",
+      "name": "Security Controls",
+      "coverage": "full",
+      "mechanism": "antex-respond revokes sessions and blocks; shadow controls loosened on purpose",
+      "approaches": [
+        "Affect/Prevent",
+        "Affect/Direct"
+      ]
+    },
+    {
+      "id": "EAC0019",
+      "name": "Baseline",
+      "coverage": "full",
+      "mechanism": "per-attacker seeded shadow, reset to baseline between engagements",
+      "approaches": [
+        "Affect/Prevent"
+      ]
+    },
+    {
+      "id": "EAC0020",
+      "name": "Isolation",
+      "coverage": "full",
+      "mechanism": "shadow network isolation; real app untouched; RoE",
+      "approaches": [
+        "Affect/Prevent",
+        "Affect/Disrupt"
+      ]
+    },
+    {
+      "id": "EAC0021",
+      "name": "Attack Vector Migration",
+      "coverage": "full",
+      "mechanism": "edge migrates confirmed attackers to the shadow transparently",
+      "approaches": [
+        "Affect/Direct"
+      ]
+    },
+    {
+      "id": "EAC0022",
+      "name": "Artifact Diversity",
+      "coverage": "full",
+      "mechanism": "seeded filesystem, database, accounts and logs (realism checklist)",
+      "approaches": [
+        "Elicit/Reassure",
+        "Elicit/Motivate"
+      ]
+    },
+    {
+      "id": "EAC0023",
+      "name": "Introduced Vulnerabilities",
+      "coverage": "full",
+      "mechanism": "decoy vulnerabilities that work only on the shadow",
+      "approaches": [
+        "Expose/Detect",
+        "Affect/Direct",
+        "Elicit/Motivate"
+      ]
+    },
+    {
+      "id": "SAC0001",
+      "name": "Operational Objective",
+      "coverage": "full",
+      "mechanism": "Operational Objective weights (Expose/Affect/Elicit) in the signed policy",
+      "approaches": [
+        "Prepare/Plan"
+      ]
+    },
+    {
+      "id": "SAC0002",
+      "name": "Persona Creation",
+      "coverage": "full",
+      "mechanism": "cast written in engine.json or derived from the deployment secret",
+      "approaches": [
+        "Prepare/Plan"
+      ]
+    },
+    {
+      "id": "SAC0003",
+      "name": "Storyboarding",
+      "coverage": "full",
+      "mechanism": "narrative engine storylines (flag trail, RoE expiry)",
+      "approaches": [
+        "Prepare/Plan"
+      ]
+    },
+    {
+      "id": "SAC0004",
+      "name": "Cyber Threat Intelligence",
+      "coverage": "full",
+      "mechanism": "attacker profiles plus external CTI (Elastic, Gambit, NorForge indicators)",
+      "approaches": [
+        "Prepare/Plan",
+        "Understand/Analyze"
+      ]
+    },
+    {
+      "id": "SAC0005",
+      "name": "Gating Criteria",
+      "coverage": "full",
+      "mechanism": "gates: BFP = 0, primary leakage, RoE, kill switch",
+      "approaches": [
+        "Prepare/Plan"
+      ]
+    },
+    {
+      "id": "SAC0006",
+      "name": "After-Action Review",
+      "coverage": "full",
+      "mechanism": "per-engagement scorecard and weekly after-action review",
+      "approaches": [
+        "Understand/Analyze"
+      ]
+    },
+    {
+      "id": "SAC0009",
+      "name": "Threat Model",
+      "coverage": "full",
+      "mechanism": "LLM-attacker threat model mapped to MITRE ATLAS",
+      "approaches": [
+        "Prepare/Plan",
+        "Understand/Analyze"
+      ]
+    },
+    {
+      "id": "SAC0012",
+      "name": "Engagement Environment",
+      "coverage": "full",
+      "mechanism": "range and shadow design; lab calibration environment",
+      "approaches": [
+        "Prepare/Plan"
+      ]
+    }
+  ],
+  "summary": {
+    "full": 26,
+    "partial": 3,
+    "none": 0,
+    "n/a": 2,
+    "pairings": 51,
+    "applicable_pairings": 48,
+    "covered_pairings": 48
+  }
+}

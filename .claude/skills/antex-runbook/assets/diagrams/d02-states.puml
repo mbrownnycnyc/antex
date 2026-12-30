@@ -1,0 +1,12 @@
+@startuml d02-states
+!include obsidian.iuml
+title Who gets what - {{ENGAGEMENT}}
+state normal : the real application
+state suspect : the real application\nplus breadcrumbs and 429
+state confirmed : the shadow only
+[*] --> normal
+normal --> suspect : sentinel path, attack payload,\nscanner tempo
+suspect --> confirmed : planted credential used,\ndecoy exploited
+suspect --> normal : approver releases
+confirmed --> normal : approver releases
+@enduml

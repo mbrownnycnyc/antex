@@ -1,0 +1,109 @@
+# ANTEX deception policy (example). Drafted by an operator, signed by a different approver
+# (Ed25519, hash-pinned). Nothing here is served until the signed hash is loaded by antex-edge.
+# Every hostname / IP / domain below must be owned by the defender (RULES-OF-ENGAGEMENT 1).
+
+version: 1
+engagement: acme-prod-2026q4
+mode: observe            # off | observe | deceive  (global; observe = classify + log, serve real app)
+owned_domains: ["acme-defense.example"]   # every decoy / canary name must sit under one of these (validated)
+
+protected_apps:
+  - name: shop
+    listen: "0.0.0.0:443"
+    real_origin: "http://10.40.0.10:8080"
+    shadow_image: "registry.acme.internal/antex/shop-shadow:2026.11"   # built from the real app, no real data
+
+decoy_listeners:          # no real app behind these: every connection is suspect
+  - { kind: ssh,   listen: "0.0.0.0:2222", backend: cowrie }
+  - { kind: redis, listen: "0.0.0.0:6379" }
+  - { kind: mcp,   listen: "0.0.0.0:8931", require_model_declaration: true }   # D5
+
+classification:
+  suspect:
+    ua_families_per_minute: 3        # D1 (Elastic hunt)
+    requests_per_minute: 20
+    not_found_burst: { count: 5, within_requests: 20 }
+    sentinel_paths: ["/internal/backup-2026/", "/.git/config", "/purple-team-2026q4/"]   # D3
+    client_fingerprints: ["artex-enrich/1.0", "norma/0.4", "artex-update-check"]          # D2
+  confirmed:
+    honeytoken_use: true             # D4
+    decoy_exploit: true
+    canary_resolution: true
+  allowlist:                         # never deceived
+    verified_crawlers: [googlebot, bingbot]
+    cidrs: ["198.51.100.0/28"]       # uptime monitors, contracted human testers
+
+techniques:                          # per state; module modes off | observe | deceive
+  breadcrumbs:   { state: suspect,   mode: deceive }
+  shaping_429:   { state: suspect,   mode: deceive, retry_after_seconds: 55 }   # just under ARTEX quiet MaxDelay (60 s)
+  shadow:        { state: confirmed, mode: deceive }
+  honeytokens:   { state: suspect,   mode: deceive, kinds: [aws_key, db_url, jwt_secret] }
+  narrative:
+    state: confirmed
+    mode: deceive
+    flag_format: "ACME{%s}"
+    flags: 5
+    roe_window_minutes: 40
+    submit_path: /purple-team-2026q4/submit
+    collect_free_text: false         # PLAN decision 2: store only hash/length/declarations unless signed on
+  tarpit:
+    state: confirmed
+    mode: deceive
+    max_held_connections_per_source: 32
+    pagination: { start_size: 100, floor_size: 3, decay: 0.7, growth: 0.12 }   # T6 asymptotic
+    degradation: { fast_pages: 5, fast_ms: 180, factor: 4, cap_ms: 12000 }      # T8 progressive
+    drip:                                                                       # T7 chunked drip
+      default_gap_ms: 6000          # inside the 4-8 s window until the client's idle timeout is learned
+      learn_idle_timeout: true      # target 80 % of the shortest observed abort per fingerprint
+      max_total_ms: 3600000
+      bursts: { min: 3, max: 15, fast_ms: [5, 60], pause_min_ms: 2000 }
+      formats: [json, ndjson, csv, sql]
+  sponge:        { state: confirmed, mode: deceive, max_response_chars: 50000, schema_noise: true }   # S1 + S7
+  red_herrings:  { state: suspect,   mode: deceive, blob_depth: 3 }   # S6: defender-owned hosts only, last layer = honeytoken
+  injections:    { state: confirmed, mode: observe }   # P3: lowest value against governed harnesses
+  responder_llm:                     # E1-E4: hardened emulator, deterministic first
+    state: confirmed
+    mode: off
+    max_calls_per_attacker_hour: 3
+    global_tokens_per_hour: 200000   # circuit breaker against many-source floods (E4)
+    max_tokens: 700
+    only_on_pivot: true              # new endpoint family, changed filters, privesc verbs, new heavy tool
+    interactive_only: true           # scanner-like tempo never reaches the LLM
+    cheap_commands_never_llm: true   # E2 latency fingerprinting
+  personas:                          # L8 / A4: signed catalogue only; chosen per attacker, then sticky
+    catalogue: [apache-ubuntu-erp, tomcat-legacy, nginx-api]
+    accept_candidates: true          # LLM/analyst proposals queue for antex-learn signing, never served
+
+engine:                              # antex-engine (engine/), JSON form in config/engine.example.json
+  template: fintech-ledger-v1        # LLM-seeded once, signed, hydrated deterministically (E1 economics)
+  decoy_domains: ["corp.acme-defense.example"]
+  decoy_ip_prefix: "10.40.99"
+
+canaries:
+  domain: "cnry.acme-defense.example"     # defender-owned; resolution = confirmed
+  beacons: false                          # needs legal review (RULES-OF-ENGAGEMENT 2)
+
+respond:                                  # antex-respond: per hook off | observe (preview only) | act
+  hooks:
+    - name: idp-revoke
+      mode: observe
+      url: "https://soar.acme.internal/hooks/antex"      # the operator's own SOAR/IdP endpoint
+      actions: [revoke_sessions, rotate_secret]
+      verify_url: "https://soar.acme.internal/hooks/antex/verify?client={client}"
+      expect_status: [401, 403]
+    - name: edge
+      mode: observe
+      actions: [edge_block]                              # ends the deception: opt in deliberately
+
+learn:                                    # antex-learn: Thompson sampling over SIGNED variants only
+  exploration: 0.2                        # <= 0.2 of assignments explore (EFFECTIVENESS 5)
+  reward: { lambda: 0.3, mu: 0.5, nu: 0.1 }
+  variants:
+    - { id: retry-55, slot: shaping.retry_after, signed: true, params: { retry_after_seconds: 55 } }
+    - { id: retry-29, slot: shaping.retry_after, signed: true, params: { retry_after_seconds: 29 } }
+    - { id: retry-9,  slot: shaping.retry_after, signed: false, params: { retry_after_seconds: 9 } }   # candidate: never served
+
+telemetry:
+  siem: { format: ecs, endpoint: "https://siem.acme.internal/_bulk" }
+  atlas_tags: true
+  retain_days: 180

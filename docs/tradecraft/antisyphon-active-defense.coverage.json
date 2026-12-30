@@ -1,0 +1,37 @@
+{
+  "pack": "antisyphon-active-defense",
+  "framework": "MITRE Engage v1.0",
+  "source": "Antisyphon / Black Hills InfoSec - Active Defense and Cyber Deception (cited; no code vendored)",
+  "generated": "2026-12-29",
+  "note": "Engage activities this pack contributes (partial or full). Activities not listed are 'none' for this pack. Coverage mirrors the architecture-site heatmap column 'AntiSyphon Active Defense'.",
+  "activities": [
+    { "id": "SAC0004", "name": "Cyber Threat Intelligence", "coverage": "full", "techniques": ["A14"], "mechanism": "honeypot interactions feed attacker profiles and CTI" },
+    { "id": "SAC0005", "name": "Gating Criteria", "coverage": "full", "techniques": ["A13"], "mechanism": "warning banners and RoE / legal framing gate the engagement" },
+    { "id": "SAC0009", "name": "Threat Model", "coverage": "full", "techniques": ["A14"], "mechanism": "know-thy-enemy: a threat model drives which lures to plant" },
+    { "id": "SAC0012", "name": "Engagement Environment", "coverage": "partial", "techniques": ["A2", "A7"], "mechanism": "decoy service / app surface stood up on the shadow" },
+    { "id": "SAC0001", "name": "Operational Objective", "coverage": "partial", "techniques": ["A13"], "mechanism": "deception objective carried in banner and narrative" },
+    { "id": "SAC0002", "name": "Persona Creation", "coverage": "partial", "techniques": ["A11"], "mechanism": "honey users as decoy personas" },
+
+    { "id": "EAC0001", "name": "API Monitoring", "coverage": "partial", "techniques": ["A7"], "mechanism": "web / application honeypots log API calls" },
+    { "id": "EAC0002", "name": "Network Monitoring", "coverage": "full", "techniques": ["A5", "A9"], "mechanism": "honey DNS and multi-service canaries log every touch" },
+    { "id": "EAC0003", "name": "System Activity Monitoring", "coverage": "full", "techniques": ["A8"], "mechanism": "cowrie-style shadow shell records emulated commands with a rule key" },
+    { "id": "EAC0004", "name": "Network Analysis", "coverage": "full", "techniques": ["A9"], "mechanism": "canary telemetry (tempo, client mix, TLS fingerprint) analyzed and tagged" },
+    { "id": "EAC0005", "name": "Lures", "coverage": "full", "techniques": ["A1", "A5", "A11"], "mechanism": "spidertrap links, honey DNS, honeytokens and honey users" },
+    { "id": "EAC0013", "name": "Malware Detonation", "coverage": "partial", "techniques": ["A8"], "mechanism": "shadow shell captures payloads byte-for-byte; detonation handed to an operator sandbox" },
+    { "id": "EAC0023", "name": "Introduced Vulnerabilities", "coverage": "full", "techniques": ["A6"], "mechanism": "decoy vulnerabilities that work only on the shadow" },
+    { "id": "EAC0014", "name": "Software Manipulation", "coverage": "full", "techniques": ["A2"], "mechanism": "portspoof-style fake service responses and spoofed banners" },
+
+    { "id": "EAC0016", "name": "Network Manipulation", "coverage": "full", "techniques": ["A3"], "mechanism": "tarpitting: 429 shaping, slow-drip, sticky connections on the shadow" },
+    { "id": "EAC0020", "name": "Isolation", "coverage": "partial", "techniques": ["A2"], "mechanism": "decoy surface segmented onto the shadow; real app untouched" },
+    { "id": "EAC0018", "name": "Security Controls", "coverage": "partial", "techniques": ["A10"], "mechanism": "honeyport connect marks the caller; block published out-of-band to GTFO" },
+    { "id": "EAC0021", "name": "Attack Vector Migration", "coverage": "full", "techniques": ["A1", "A4"], "mechanism": "edge migrates confirmed attackers to the shadow / spidertrap transparently" },
+
+    { "id": "EAC0006", "name": "Application Diversity", "coverage": "full", "techniques": ["A7"], "mechanism": "application-specific decoy apps across the surface" },
+    { "id": "EAC0022", "name": "Artifact Diversity", "coverage": "full", "techniques": ["A12"], "mechanism": "seeded filesystem, configs, READMEs, backdated data" },
+    { "id": "EAC0007", "name": "Network Diversity", "coverage": "full", "techniques": ["A2"], "mechanism": "portspoof emulates a broad, varied service surface" },
+    { "id": "EAC0008", "name": "Burn-In", "coverage": "partial", "techniques": ["A12"], "mechanism": "backdated timestamps and seeded history on decoys" },
+    { "id": "EAC0015", "name": "Information Manipulation", "coverage": "full", "techniques": ["A13"], "mechanism": "warning banners and deceptive narrative content" },
+    { "id": "EAC0011", "name": "Pocket Litter", "coverage": "full", "techniques": ["A12"], "mechanism": "decoy files, configs and documents" },
+    { "id": "EAC0012", "name": "Personas", "coverage": "partial", "techniques": ["A11"], "mechanism": "honey users imply people behind the decoy" }
+  ]
+}

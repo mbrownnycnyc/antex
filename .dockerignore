@@ -1,0 +1,10 @@
+.git
+.venv
+node_modules
+**/node_modules
+web/dist
+data
+deploy/.env
+**/.env
+*.log
+docs

@@ -1,0 +1,13 @@
+{
+  "name": "antex-engine",
+  "version": "0.1.0",
+  "private": true,
+  "description": "ANTEX semantic tarpit, state store and hardened LLM emulator (deterministic first, LLM on pivot only)",
+  "type": "module",
+  "engines": { "node": ">=23.6" },
+  "scripts": {
+    "start": "node src/main.ts",
+    "test": "node --test \"test/*.test.ts\"",
+    "typecheck": "node ../node_modules/typescript/bin/tsc -p tsconfig.json"
+  }
+}

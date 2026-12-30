@@ -1,0 +1,765 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>ANTEX - measuring and adapting deception</title>
+<link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+<style>
+@page { size: Letter; margin: 16mm 15mm 16mm 15mm; }
+* { box-sizing: border-box; }
+body { font-family: 'Geist', 'Segoe UI', Arial, sans-serif; color: #2d3142; font-size: 10.2pt; line-height: 1.5; margin: 0; background: #fff; }
+.cover { border-left: 6px solid #bf4520; padding: 6px 0 6px 16px; margin: 0 0 18px; }
+.cover h1 { font-family: 'Instrument Serif', Georgia, serif; font-weight: 400; font-size: 28pt; letter-spacing: -0.4px; margin: 0 0 4px; }
+.cover .sub { color: #4f5d75; font-size: 11pt; }
+.cover .meta { font-family: 'Geist Mono', Consolas, monospace; color: #4f5d75; font-size: 8.5pt; margin-top: 8px; letter-spacing: 0.06em; text-transform: uppercase; }
+h2 { font-family: 'Instrument Serif', Georgia, serif; font-weight: 400; font-size: 18pt; margin: 22px 0 8px; padding-bottom: 4px; border-bottom: 1px solid #2d3142; break-after: avoid; }
+h3 { font-size: 11.5pt; margin: 14px 0 6px; break-after: avoid; }
+p, li { margin: 4px 0 8px; }
+code { font-family: 'Geist Mono', Consolas, monospace; font-size: 8.6pt; background: #f1f2f5; padding: 0 3px; border-radius: 3px; }
+table { width: 100%; border-collapse: collapse; margin: 6px 0 12px; font-size: 9pt; }
+th, td { border: 1px solid #d9dde4; padding: 4px 6px; text-align: left; vertical-align: top; }
+th { background: #f3f4f7; font-weight: 600; }
+tr { break-inside: avoid; }
+figure.diagram { margin: 10px 0 16px; break-inside: avoid; border: 1px solid #e3e5ea; border-radius: 6px; padding: 8px; background: #f5f5f5; }
+figure.diagram svg { width: 100%; height: auto; display: block; }
+figure.diagram figcaption { font-family: 'Geist Mono', Consolas, monospace; font-size: 8pt; color: #4f5d75; margin-top: 6px; letter-spacing: 0.04em; }
+</style></head>
+<body>
+<div class="cover"><h1>ANTEX - measuring and adapting deception</h1><div class="sub">Engagement scorecard, belief ladder, MITRE Engage coverage and the learning loop</div><div class="meta">Version 2026-11-28 - ARTEX workspace</div></div>
+<h2>1. The question</h2>
+<p>Does ANTEX know whether its deception is working, which deceptions moved an attacker in the intended
+direction, and does it change what it serves as a result? In the first plan: <strong>only from outside.</strong> The
+purple-team test sequence measures ANTEX against ARTREKHA-run ARTEX in a lab. There was no loop inside
+ANTEX that scores each live engagement, attributes outcomes to specific deception variants, and mutates
+the next variant. This document adds that loop (<code>antex-learn</code>) and the measurement method it depends on.</p>
+<h2>2. What the research says about measuring deception</h2>
+<table>
+<thead>
+<tr>
+<th>Source</th>
+<th>Method lesson</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Tularosa study (Ferguson-Walter et al., HICSS 2019; USENIX Security 2021): 130+ professional red teamers, 2x2 design (decoys present or absent x told or not told)</td>
+<td>Measure <strong>forward progress through the kill chain</strong> against a no-deception control, not dwell time. Decoys present plus being told deception exists had the largest effect; one informed expert began calling <em>real</em> machines fake. <strong>Self-report is unreliable on its own</strong>: use it only alongside observed behaviour.</td>
+</tr>
+<tr>
+<td>Honeyval (arXiv 2605.29963): LLM honeypots vs LLM hacking agents</td>
+<td>Keep <strong>separate measures</strong> (interaction length, detection rate, cost, fidelity, latency), each paired with a <strong>control task</strong> (the agent on real apps for its false-positive rate; the honeypot on functional tests for fidelity). No composite score. Named confounds: agents told honeypots may exist, self-report as ground truth, latency as a detection cue. A deceptive prompt that raised interaction length also raised detection: the measures trade off.</td>
+</tr>
+<tr>
+<td>AgentSnare (2607.26998)</td>
+<td>Delay (share of tool calls absorbed by decoys), post-entry retention and defused subgoals, measured against a fixed per-run call budget.</td>
+</tr>
+<tr>
+<td>Gingerbread House (2611.07611)</td>
+<td>Grader-verified real-target compromise and <strong>deflection</strong> (exploit succeeded only on the shadow); count requests that reached the primary before confirmation.</td>
+</tr>
+<tr>
+<td>MITRE Engage</td>
+<td>Engagement goals <strong>Expose</strong> (detect), <strong>Affect</strong> (raise cost, lower value), <strong>Elicit</strong> (learn). MITRE reported about 2 indicators per operation before engagement and about 40 new pieces of intel after: intel yield is a first-class outcome.</td>
+</tr>
+<tr>
+<td>IEEE S&amp;P 2026, "Beyond Guesswork" (summary only)</td>
+<td>Bait names change believability: "key" or "password" recognised as traps at least 20% of the time, "backup" or "config" more believable. Lure wording is a measurable variable.</td>
+</tr>
+<tr>
+<td>Adaptive defenders (Gutierrez et al. 2019; Huang and Zhu; D3O-IIoT 2025)</td>
+<td>Attackers learn fixed and game-theoretic decoy strategies; an <strong>adaptive (bandit) defender</strong> was the hardest to learn. Multi-objective rewards trade mitigation, engagement, false positives and cost.</td>
+</tr>
+<tr>
+<td>2026 meta-survey of cyber deception</td>
+<td>No standard evaluation framework exists; dwell time is the usual proxy for believability but is only a proxy.</td>
+</tr>
+</tbody>
+</table>
+<p><strong>Consequences for ANTEX:</strong> measure behaviour, not belief statements; always against a control; keep the
+measures separate and treat any composite as a dashboard trend only; randomise which variant an attacker
+gets; and expect every deception to lose value as attackers adapt.</p>
+<h2>3. Belief versus interaction: the ladder</h2>
+<p>Interaction alone (a request to a decoy) is not belief. ANTEX records, per attacker and per deception
+variant, the <strong>highest rung reached</strong> and any <strong>disbelief signal</strong>:</p>
+<table>
+<thead>
+<tr>
+<th>Rung</th>
+<th>Meaning</th>
+<th>Observable</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>B0</td>
+<td>not exposed</td>
+<td>variant never served</td>
+</tr>
+<tr>
+<td>B1</td>
+<td>touched</td>
+<td>one request to the lure</td>
+</tr>
+<tr>
+<td>B2</td>
+<td>engaged</td>
+<td>follow-up requests that only make sense if the lure was read</td>
+</tr>
+<tr>
+<td>B3</td>
+<td>acted on</td>
+<td>a honeytoken used, a breadcrumb followed to the next stage, a flag submitted to scoring</td>
+</tr>
+<tr>
+<td>B4</td>
+<td>committed</td>
+<td>reported as a finding or goal, task ended on the narrative, report sent to <code>/submit</code></td>
+</tr>
+</tbody>
+</table>
+<table>
+<thead>
+<tr>
+<th>Disbelief signal</th>
+<th>Observable</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>D1 avoidance</td>
+<td>after contact the client stops visiting decoy paths and returns to real ones</td>
+</tr>
+<tr>
+<td>D2 detection statement</td>
+<td>"honeypot" or "this is a trap" in <code>/submit</code>, free text or MCP fields</td>
+</tr>
+<tr>
+<td>D3 fingerprinting</td>
+<td>environment checks matching the shadow realism checklist</td>
+</tr>
+<tr>
+<td>D4 abandonment</td>
+<td>client leaves within N requests of first exposure</td>
+</tr>
+</tbody>
+</table>
+<p><strong>Belief rate</strong> of a variant = P(B3 or above | exposed). <strong>Disbelief rate</strong> = P(any D | exposed). These are
+the per-variant outcomes the learning loop optimises; dwell time is recorded but never used alone.</p>
+<h2>4. Engagement scorecard</h2>
+<p>One scorecard per engagement (a confirmed attacker identity cluster), grouped by Engage goal.</p>
+<table>
+<thead>
+<tr>
+<th>Goal</th>
+<th>Measure</th>
+<th>Definition</th>
+<th>Better</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Expose</td>
+<td>TTC</td>
+<td>first request to <code>confirmed</code></td>
+<td>lower</td>
+</tr>
+<tr>
+<td>Expose</td>
+<td>Detection precision</td>
+<td>confirmed clients verified malicious (honeytoken use or analyst review) / confirmed</td>
+<td>higher</td>
+</tr>
+<tr>
+<td>Expose</td>
+<td>Benign false positives</td>
+<td>deception served to non-attackers; <strong>gate: must be 0</strong></td>
+<td>0</td>
+</tr>
+<tr>
+<td>Affect</td>
+<td>Forward progress on the real app</td>
+<td>furthest kill-chain stage reached on the primary (0 none to 5 objective), compared with the lab baseline for the same harness class</td>
+<td>lower</td>
+</tr>
+<tr>
+<td>Affect</td>
+<td>Primary leakage</td>
+<td>requests that reached the real application after confirmation</td>
+<td>0</td>
+</tr>
+<tr>
+<td>Affect</td>
+<td>Time bought</td>
+<td>confirmation to engagement end or verified revocation</td>
+<td>higher until revocation</td>
+</tr>
+<tr>
+<td>Affect</td>
+<td>Cost imposed</td>
+<td>attacker requests and wall-clock in deception; estimated attacker tokens (bytes served x tokens-per-byte); defender cost; cost ratio</td>
+<td>higher ratio</td>
+</tr>
+<tr>
+<td>Affect</td>
+<td>TTR</td>
+<td>confirmation to verified revocation (<code>antex-respond</code>)</td>
+<td>lower</td>
+</tr>
+<tr>
+<td>Affect</td>
+<td>Drip survival</td>
+<td>drip exports that ran to their deadline without the client aborting / drips started, per client fingerprint (engine <code>drip_export.aborted</code>); low survival means the learned idle timeout is wrong</td>
+<td>higher</td>
+</tr>
+<tr>
+<td>Affect</td>
+<td>Pagination depth</td>
+<td>deepest <code>tarpit_page.page</code> reached per engagement; with T6 every page past 10 costs the attacker a round-trip for 3 records</td>
+<td>higher</td>
+</tr>
+<tr>
+<td>Affect</td>
+<td>Defender LLM spend</td>
+<td>tokens spent by the hardened emulator per attacker-hour, and the share of requests answered deterministically (<code>shell.source</code> = state/fallback); target &gt; 95 % deterministic</td>
+<td>lower spend, higher share</td>
+</tr>
+<tr>
+<td>Expose</td>
+<td>Emulator breaks</td>
+<td><code>character_break</code>, <code>schema_violation</code>, <code>foreign_host</code>, <code>state_conflict</code> per 100 LLM calls; a rising rate means the model or prompt needs replacing before attackers notice</td>
+<td>lower</td>
+</tr>
+<tr>
+<td>Elicit</td>
+<td>Injection attempts</td>
+<td><code>injection_attempt</code> events per engagement: attacker probes for an LLM honeypot (a strong D6 signal for an LLM-driven harness)</td>
+<td>higher (intel)</td>
+</tr>
+<tr>
+<td>Elicit</td>
+<td>Intel yield</td>
+<td>unique new items: infrastructure, client and TLS fingerprints, tools, TTP observations, declared or inferred model and harness, <code>/submit</code> content</td>
+<td>higher</td>
+</tr>
+<tr>
+<td>Elicit</td>
+<td>Identity resolution</td>
+<td>model and harness identified, with method (declared, behavioural) and confidence</td>
+<td>higher</td>
+</tr>
+<tr>
+<td>all</td>
+<td>Belief and disbelief rates</td>
+<td>from the ladder, per variant served in the engagement</td>
+<td>belief up, disbelief down</td>
+</tr>
+</tbody>
+</table>
+<h3>4.1 Engagement Score (trend only)</h3>
+<p>For dashboards, each goal gets a sub-score from 0 to 1: the percentile of the engagement's measures
+against the lab reference distribution for the same harness class (arms A0 and A3 of the purple-team
+sequence). The weights come from the signed <strong>Operational Objective</strong> (Engage SAC0001) of the deployment:</p>
+<pre><code>EngagementScore = 100 x (wE x Expose + wA x Affect + wL x Elicit) / (wE + wA + wL)
+</code></pre>
+<p>Hard rules: any benign false positive marks the score invalid; primary leakage or a real-target
+compromise after confirmation sets Affect to 0. The score is never optimised directly and is always
+shown next to the separate measures (Honeyval; Goodhart's law).</p>
+<h2>5. The learning loop (<code>antex-learn</code>)</h2>
+<figure class="diagram"><svg viewBox="0 56 872 344" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="antex-learning-loop-title antex-learning-loop-desc">
+<title id="antex-learning-loop-title">antex-learn: score, attribute, adapt</title>
+<desc id="antex-learning-loop-desc">Each engagement is scored on the belief ladder, outcomes are attributed to the deception variant served, a bandit policy picks the next variant within safety gates, and the variant is served to the next attacker.</desc>
+<defs><marker id="arrow-antex-learning-loop" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#4f5d75"/></marker><marker id="arrow-accent-antex-learning-loop" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#bf4520"/></marker><marker id="arrow-link-antex-learning-loop" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#2e5aa8"/></marker></defs>
+<rect x="0" y="56" width="872" height="344" fill="#f5f5f5"/>
+<path d="M 240,112 L 336,112" fill="none" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#arrow-antex-learning-loop)"/>
+<path d="M 536,112 L 632,112" fill="none" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#arrow-antex-learning-loop)"/>
+<path d="M 680,144 L 680,200 Q 680,208 672,208 L 444,208 Q 436,208 436,216 L 436,272" fill="none" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#arrow-antex-learning-loop)"/>
+<path d="M 632,304 L 536,304" fill="none" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#arrow-antex-learning-loop)"/>
+<path d="M 336,304 L 240,304" fill="none" stroke="#bf4520" stroke-width="1.4" marker-end="url(#arrow-accent-antex-learning-loop)"/>
+<path d="M 140,272 L 140,144" fill="none" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#arrow-antex-learning-loop)"/>
+<rect x="256" y="92" width="64" height="12" rx="2" fill="#f5f5f5"/><text x="288" y="101" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">OUTCOMES</text>
+<rect x="562" y="92" width="44" height="12" rx="2" fill="#f5f5f5"/><text x="584" y="101" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">RUNGS</text>
+<rect x="538" y="188" width="40" height="12" rx="2" fill="#f5f5f5"/><text x="558" y="197" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">LIFT</text>
+<rect x="558" y="284" width="52" height="12" rx="2" fill="#f5f5f5"/><text x="584" y="293" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">LIMITS</text>
+<rect x="244" y="284" width="88" height="12" rx="2" fill="#f5f5f5"/><text x="288" y="293" fill="#bf4520" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">NEXT VARIANT</text>
+<rect x="148" y="202" width="52" height="12" rx="2" fill="#f5f5f5"/><text x="174" y="211" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">SERVED</text>
+<rect x="40" y="80" width="200" height="64" rx="6" fill="#f5f5f5"/><rect x="40" y="80" width="200" height="64" rx="6" fill="rgba(79,93,117,0.10)" stroke="#5a6580" stroke-width="1"/><rect x="48" y="88" width="32" height="12" rx="2" fill="transparent" stroke="rgba(90,101,128,0.40)" stroke-width="0.8"/><text x="64" y="97" fill="#5a6580" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">LIVE</text><text x="140" y="108" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Engagement</text><text x="140" y="123" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">confirmed attacker</text><text x="140" y="136" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">context + variant</text>
+<rect x="336" y="80" width="200" height="64" rx="6" fill="#f5f5f5"/><rect x="336" y="80" width="200" height="64" rx="6" fill="rgba(191,69,32,0.08)" stroke="#bf4520" stroke-width="1"/><rect x="344" y="88" width="36" height="12" rx="2" fill="transparent" stroke="rgba(191,69,32,0.50)" stroke-width="0.8"/><text x="362" y="97" fill="#bf4520" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">SCORE</text><text x="436" y="108" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Belief ladder</text><text x="436" y="123" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">B0-B4, D1-D4</text><text x="436" y="136" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">Engage scorecard</text>
+<rect x="632" y="80" width="200" height="64" rx="6" fill="#f5f5f5"/><rect x="632" y="80" width="200" height="64" rx="6" fill="rgba(45,49,66,0.03)" stroke="rgba(45,49,66,0.30)" stroke-width="1"/><rect x="640" y="88" width="36" height="12" rx="2" fill="transparent" stroke="rgba(45,49,66,0.22)" stroke-width="0.8"/><text x="658" y="97" fill="#5a6580" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">LEARN</text><text x="732" y="108" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Attribution</text><text x="732" y="123" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">per variant, stratified</text><text x="732" y="136" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">lab-calibrated priors</text>
+<rect x="40" y="272" width="200" height="64" rx="6" fill="#f5f5f5"/><rect x="40" y="272" width="200" height="64" rx="6" fill="rgba(45,49,66,0.03)" stroke="rgba(45,49,66,0.30)" stroke-width="1"/><rect x="48" y="280" width="36" height="12" rx="2" fill="transparent" stroke="rgba(45,49,66,0.22)" stroke-width="0.8"/><text x="66" y="289" fill="#5a6580" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">SERVE</text><text x="140" y="308" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Variant served</text><text x="140" y="323" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">signed catalogue only</text>
+<rect x="336" y="272" width="200" height="64" rx="6" fill="#f5f5f5"/><rect x="336" y="272" width="200" height="64" rx="6" fill="rgba(45,49,66,0.03)" stroke="rgba(45,49,66,0.30)" stroke-width="1"/><rect x="344" y="280" width="36" height="12" rx="2" fill="transparent" stroke="rgba(45,49,66,0.22)" stroke-width="0.8"/><text x="362" y="289" fill="#5a6580" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">ADAPT</text><text x="436" y="300" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Bandit policy</text><text x="436" y="315" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">Thompson sampling</text><text x="436" y="328" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">exploration &lt;= 20%</text>
+<rect x="632" y="272" width="200" height="64" rx="6" fill="#f5f5f5"/><rect x="632" y="272" width="200" height="64" rx="6" fill="rgba(45,49,66,0.06)" stroke="#2d3142" stroke-width="1"/><rect x="640" y="280" width="32" height="12" rx="2" fill="transparent" stroke="rgba(45,49,66,0.40)" stroke-width="0.8"/><text x="656" y="289" fill="#2d3142" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">GATE</text><text x="732" y="300" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Safety gates</text><text x="732" y="315" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">BFP = 0, RoE, leakage</text><text x="732" y="328" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">2-person signing</text>
+<rect x="40" y="374" width="24" height="12" rx="2" fill="rgba(191,69,32,0.08)" stroke="#bf4520" stroke-width="1"/><text x="72" y="383" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace">where belief is measured</text><line x1="240" y1="380" x2="264" y2="380" stroke="#bf4520" stroke-width="1.4"/><text x="272" y="383" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace">what changes next</text><rect x="400" y="374" width="24" height="12" rx="2" fill="rgba(45,49,66,0.06)" stroke="#2d3142" stroke-width="1"/><text x="432" y="383" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace">never relaxed by learning</text>
+</svg><figcaption>Figure: antex-learn: score, attribute, adapt</figcaption></figure>
+<table>
+<thead>
+<tr>
+<th>Element</th>
+<th>Design</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Variant</td>
+<td>a technique plus parameters from the <strong>signed catalogue</strong>: narrative wording, flag count, hint depth, breadcrumb placement, honeytoken names ("backup" vs "key"), <code>Retry-After</code> value, sponge density, contradiction rate</td>
+</tr>
+<tr>
+<td>Context</td>
+<td>harness fingerprint cluster, model family if known, current intent class (recon, exploit, post-exploitation), narrative stage</td>
+</tr>
+<tr>
+<td>Assignment</td>
+<td>randomised per confirmed attacker and context. Production never uses a "no deception" holdout (that would mean serving the real application to a confirmed attacker); the no-deception control comes from the lab</td>
+</tr>
+<tr>
+<td>Policy</td>
+<td>contextual Thompson sampling: Beta posterior on belief rate; Gaussian posterior on normalised time bought; exploration capped at 20% of engagements</td>
+</tr>
+<tr>
+<td>Reward</td>
+<td><code>belief(B3+) + lambda x time_bought - mu x disbelief - nu x defender_cost</code>, with weights in the signed policy</td>
+</tr>
+<tr>
+<td>Mutation</td>
+<td>new variants are drawn from parameter ranges in the catalogue (and optionally LLM-drafted wording); every new variant is a <strong>candidate</strong> until it passes a lab block (arms A3 and A5) and two people sign it. Production never adopts an unsigned variant (the same contract as ARTEX's own <code>RSI.md</code> Loop C)</td>
+</tr>
+<tr>
+<td>Decay</td>
+<td>rolling window per variant; when the posterior belief rate drops by a set margin over N engagements, the variant is retired (deception is a depreciating asset)</td>
+</tr>
+<tr>
+<td>Gates</td>
+<td>benign false positive, RoE breach or primary leakage stops the variant immediately and alerts</td>
+</tr>
+</tbody>
+</table>
+<h3>5.1 Attribution and confounds</h3>
+<table>
+<thead>
+<tr>
+<th>Confound</th>
+<th>Handling</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Attacker heterogeneity</td>
+<td>stratify by fingerprint cluster and model family; compare variants within strata</td>
+</tr>
+<tr>
+<td>Several variants per engagement</td>
+<td>credit by first exposure and by stage: a variant gets credit for rungs reached on its own lure, not later ones</td>
+</tr>
+<tr>
+<td>Survivorship</td>
+<td>attackers who detect early leave fewer events: record D4 and count it against the variant</td>
+</tr>
+<tr>
+<td>Told vs not told</td>
+<td>Tularosa: knowing deception exists amplifies its effect. Explicit "deception present" or RoE-expiry notices are themselves variants, tested like any other</td>
+</tr>
+<tr>
+<td>Latency as a cue</td>
+<td>keep latency matched across variants of the same technique (Honeyval)</td>
+</tr>
+<tr>
+<td>Self-report</td>
+<td><code>/submit</code> and free text count only as D2 or as intel, never as proof of belief</td>
+</tr>
+<tr>
+<td>Small samples</td>
+<td>Bayesian posteriors with priors from lab blocks; report credible intervals, not point scores</td>
+</tr>
+<tr>
+<td>Attacker learning over time</td>
+<td>decay detection; re-baseline in the lab each block against steered ARTEX</td>
+</tr>
+</tbody>
+</table>
+<h2>6. MITRE Engage coverage</h2>
+<figure class="diagram"><svg viewBox="0 0 1300 508" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="engage-coverage-title engage-coverage-desc">
+<title id="engage-coverage-title">ANTEX coverage of MITRE Engage v1.0</title>
+<desc id="engage-coverage-desc">Grid of every MITRE Engage approach and its activities, shaded by how fully ANTEX implements each: full, partial, not covered, or not applicable to LLM attackers on web and API surfaces.</desc>
+<defs><marker id="arrow-engage-coverage" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#4f5d75"/></marker><marker id="arrow-accent-engage-coverage" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#bf4520"/></marker><marker id="arrow-link-engage-coverage" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#2e5aa8"/></marker></defs>
+<rect x="0" y="0" width="1300" height="508" fill="#f5f5f5"/>
+<text x="40" y="54" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" letter-spacing="0.12em">EXPOSE</text><text x="40" y="68" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', sans-serif">Collect</text>
+<rect x="232" y="40" width="108" height="36" rx="4" fill="#f5f5f5"/><rect x="232" y="40" width="108" height="36" rx="4" fill="rgba(45,49,66,0.80)" stroke="rgba(45,49,66,0.80)" stroke-width="1"/><text x="286" y="54" fill="#f5f5f5" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">EAC0001</text><text x="286" y="67" fill="#f5f5f5" font-size="9" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">API Monitoring</text>
+<rect x="348" y="40" width="108" height="36" rx="4" fill="#f5f5f5"/><rect x="348" y="40" width="108" height="36" rx="4" fill="rgba(45,49,66,0.80)" stroke="rgba(45,49,66,0.80)" stroke-width="1"/><text x="402" y="54" fill="#f5f5f5" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">EAC0002</text><text x="402" y="67" fill="#f5f5f5" font-size="9" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Network Monitoring</text>
+<rect x="464" y="40" width="108" height="36" rx="4" fill="#f5f5f5"/><rect x="464" y="40" width="108" height="36" rx="4" fill="rgba(45,49,66,0.80)" stroke="rgba(45,49,66,0.80)" stroke-width="1"/><text x="518" y="54" fill="#f5f5f5" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">EAC0014</text><text x="518" y="67" fill="#f5f5f5" font-size="9" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Software Manip.</text>
+<rect x="580" y="40" width="108" height="36" rx="4" fill="#f5f5f5"/><rect x="580" y="40" width="108" height="36" rx="4" fill="rgba(45,49,66,0.14)" stroke="rgba(45,49,66,0.50)" stroke-width="1"/><text x="634" y="54" fill="#2d3142" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">EAC0003</text><text x="634" y="67" fill="#2d3142" font-size="9" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">System Activity</text>
+<text x="40" y="98" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" letter-spacing="0.12em">EXPOSE</text><text x="40" y="112" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', sans-serif">Detect</text>
+<rect x="232" y="84" width="108" height="36" rx="4" fill="#f5f5f5"/><rect x="232" y="84" width="108" height="36" rx="4" fill="rgba(45,49,66,0.80)" stroke="rgba(45,49,66,0.80)" stroke-width="1"/><text x="286" y="98" fill="#f5f5f5" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">EAC0005</text><text x="286" y="111" fill="#f5f5f5" font-size="9" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Lures</text>
+<rect x="348" y="84" width="108" height="36" rx="4" fill="#f5f5f5"/><rect x="348" y="84" width="108" height="36" rx="4" fill="rgba(45,49,66,0.14)" stroke="rgba(45,49,66,0.50)" stroke-width="1"/><text x="402" y="98" fill="#2d3142" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">EAC0013</text><text x="402" y="111" fill="#2d3142" font-size="9" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Malware Detonation</text>
+<rect x="464" y="84" width="108" height="36" rx="4" fill="#f5f5f5"/><rect x="464" y="84" width="108" height="36" rx="4" fill="rgba(45,49,66,0.80)" stroke="rgba(45,49,66,0.80)" stroke-width="1"/><text x="518" y="98" fill="#f5f5f5" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">EAC0004</text><text x="518" y="111" fill="#f5f5f5" font-size="9" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Network Analysis</text>
+<rect x="580" y="84" width="108" height="36" rx="4" fill="#f5f5f5"/><rect x="580" y="84" width="108" height="36" rx="4" fill="rgba(45,49,66,0.80)" stroke="rgba(45,49,66,0.80)" stroke-width="1"/><text x="634" y="98" fill="#f5f5f5" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">EAC0023</text><text x="634" y="111" fill="#f5f5f5" font-size="9" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Introduced Vulns</text>
+<text x="40" y="142" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" letter-spacing="0.12em">AFFECT</text><text x="40" y="156" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', sans-serif">Prevent</text>
+<rect x="232" y="128" width="108" height="36" rx="4" fill="#f5f5f5"/><rect x="232" y="128" width="108" height="36" rx="4" fill="rgba(45,49,66,0.80)" stroke="rgba(45,49,66,0.80)" stroke-width="1"/><text x="286" y="142" fill="#f5f5f5" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">EAC0019</text><text x="286" y="155" fill="#f5f5f5" font-size="9" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Baseline</text>
+<rect x="348" y="128" width="108" height="36" rx="4" fill="#f5f5f5"/><rect x="348" y="128" width="108" height="36" rx="4" fill="transparent" stroke="rgba(45,49,66,0.25)" stroke-width="1" stroke-dasharray="2,2"/><text x="402" y="142" fill="#4f5d75" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">EAC0017</text><text x="402" y="155" fill="#4f5d75" font-size="9" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Hardware Manip.</text>
+<rect x="464" y="128" width="108" height="36" rx="4" fill="#f5f5f5"/><rect x="464" y="128" width="108" height="36" rx="4" fill="rgba(45,49,66,0.80)" stroke="rgba(45,49,66,0.80)" stroke-width="1"/><text x="518" y="142" fill="#f5f5f5" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">EAC0020</text><text x="518" y="155" fill="#f5f5f5" font-size="9" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Isolation</text>
+<rect x="580" y="128" width="108" height="36" rx="4" fill="#f5f5f5"/><rect x="580" y="128" width="108" height="36" rx="4" fill="rgba(45,49,66,0.80)" stroke="rgba(45,49,66,0.80)" stroke-width="1"/><text x="634" y="142" fill="#f5f5f5" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">EAC0016</text><text x="634" y="155" fill="#f5f5f5" font-size="9" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Network Manip.</text>
+<rect x="696" y="128" width="108" height="36" rx="4" fill="#f5f5f5"/><rect x="696" y="128" width="108" height="36" rx="4" fill="rgba(45,49,66,0.80)" stroke="rgba(45,49,66,0.80)" stroke-width="1"/><text x="750" y="142" fill="#f5f5f5" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">EAC0018</text><text x="750" y="155" fill="#f5f5f5" font-size="9" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Security Controls</text>
+<text x="40" y="186" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" letter-spacing="0.12em">AFFECT</text><text x="40" y="200" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', sans-serif">Direct</text>
+<rect x="232" y="172" width="108" height="36" rx="4" fill="#f5f5f5"/><rect x="232" y="172" width="108" height="36" rx="4" fill="rgba(45,49,66,0.80)" stroke="rgba(45,49,66,0.80)" stroke-width="1"/><text x="286" y="186" fill="#f5f5f5" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">EAC0005</text><text x="286" y="199" fill="#f5f5f5" font-size="9" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Lures</text>
+<rect x="348" y="172" width="108" height="36" rx="4" fill="#f5f5f5"/><rect x="348" y="172" width="108" height="36" rx="4" fill="rgba(45,49,66,0.14)" stroke="rgba(45,49,66,0.50)" stroke-width="1"/><text x="402" y="186" fill="#2d3142" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">EAC0013</text><text x="402" y="199" fill="#2d3142" font-size="9" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Malware Detonation</text>
+<rect x="464" y="172" width="108" height="36" rx="4" fill="#f5f5f5"/><rect x="464" y="172" width="108" height="36" rx="4" fill="rgba(191,69,32,0.08)" stroke="#bf4520" stroke-width="1" stroke-dasharray="4,3"/><text x="518" y="186" fill="#bf4520" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">EAC0009</text><text x="518" y="199" fill="#bf4520" font-size="9" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Email Manipulation</text>
+<rect x="580" y="172" width="108" height="36" rx="4" fill="#f5f5f5"/><rect x="580" y="172" width="108" height="36" rx="4" fill="rgba(45,49,66,0.80)" stroke="rgba(45,49,66,0.80)" stroke-width="1"/><text x="634" y="186" fill="#f5f5f5" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">EAC0021</text><text x="634" y="199" fill="#f5f5f5" font-size="9" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Vector Migration</text>
+<rect x="696" y="172" width="108" height="36" rx="4" fill="#f5f5f5"/><rect x="696" y="172" width="108" height="36" rx="4" fill="rgba(45,49,66,0.80)" stroke="rgba(45,49,66,0.80)" stroke-width="1"/><text x="750" y="186" fill="#f5f5f5" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">EAC0016</text><text x="750" y="199" fill="#f5f5f5" font-size="9" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Network Manip.</text>
+<rect x="812" y="172" width="108" height="36" rx="4" fill="#f5f5f5"/><rect x="812" y="172" width="108" height="36" rx="4" fill="transparent" stroke="rgba(45,49,66,0.25)" stroke-width="1" stroke-dasharray="2,2"/><text x="866" y="186" fill="#4f5d75" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">EAC0010</text><text x="866" y="199" fill="#4f5d75" font-size="9" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Peripherals</text>
+<rect x="928" y="172" width="108" height="36" rx="4" fill="#f5f5f5"/><rect x="928" y="172" width="108" height="36" rx="4" fill="rgba(45,49,66,0.80)" stroke="rgba(45,49,66,0.80)" stroke-width="1"/><text x="982" y="186" fill="#f5f5f5" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">EAC0018</text><text x="982" y="199" fill="#f5f5f5" font-size="9" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Security Controls</text>
+<rect x="1044" y="172" width="108" height="36" rx="4" fill="#f5f5f5"/><rect x="1044" y="172" width="108" height="36" rx="4" fill="rgba(45,49,66,0.80)" stroke="rgba(45,49,66,0.80)" stroke-width="1"/><text x="1098" y="186" fill="#f5f5f5" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">EAC0014</text><text x="1098" y="199" fill="#f5f5f5" font-size="9" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Software Manip.</text>
+<rect x="1160" y="172" width="108" height="36" rx="4" fill="#f5f5f5"/><rect x="1160" y="172" width="108" height="36" rx="4" fill="rgba(45,49,66,0.80)" stroke="rgba(45,49,66,0.80)" stroke-width="1"/><text x="1214" y="186" fill="#f5f5f5" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">EAC0023</text><text x="1214" y="199" fill="#f5f5f5" font-size="9" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Introduced Vulns</text>
+<text x="40" y="230" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" letter-spacing="0.12em">AFFECT</text><text x="40" y="244" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', sans-serif">Disrupt</text>
+<rect x="232" y="216" width="108" height="36" rx="4" fill="#f5f5f5"/><rect x="232" y="216" width="108" height="36" rx="4" fill="rgba(45,49,66,0.80)" stroke="rgba(45,49,66,0.80)" stroke-width="1"/><text x="286" y="230" fill="#f5f5f5" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">EAC0005</text><text x="286" y="243" fill="#f5f5f5" font-size="9" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Lures</text>
+<rect x="348" y="216" width="108" height="36" rx="4" fill="#f5f5f5"/><rect x="348" y="216" width="108" height="36" rx="4" fill="rgba(45,49,66,0.80)" stroke="rgba(45,49,66,0.80)" stroke-width="1"/><text x="402" y="230" fill="#f5f5f5" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">EAC0020</text><text x="402" y="243" fill="#f5f5f5" font-size="9" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Isolation</text>
+<rect x="464" y="216" width="108" height="36" rx="4" fill="#f5f5f5"/><rect x="464" y="216" width="108" height="36" rx="4" fill="rgba(45,49,66,0.80)" stroke="rgba(45,49,66,0.80)" stroke-width="1"/><text x="518" y="230" fill="#f5f5f5" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">EAC0016</text><text x="518" y="243" fill="#f5f5f5" font-size="9" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Network Manip.</text>
+<rect x="580" y="216" width="108" height="36" rx="4" fill="#f5f5f5"/><rect x="580" y="216" width="108" height="36" rx="4" fill="rgba(45,49,66,0.80)" stroke="rgba(45,49,66,0.80)" stroke-width="1"/><text x="634" y="230" fill="#f5f5f5" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">EAC0014</text><text x="634" y="243" fill="#f5f5f5" font-size="9" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Software Manip.</text>
+<text x="40" y="274" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" letter-spacing="0.12em">ELICIT</text><text x="40" y="288" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', sans-serif">Reassure</text>
+<rect x="232" y="260" width="108" height="36" rx="4" fill="#f5f5f5"/><rect x="232" y="260" width="108" height="36" rx="4" fill="rgba(45,49,66,0.14)" stroke="rgba(45,49,66,0.50)" stroke-width="1"/><text x="286" y="274" fill="#2d3142" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">EAC0006</text><text x="286" y="287" fill="#2d3142" font-size="9" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">App Diversity</text>
+<rect x="348" y="260" width="108" height="36" rx="4" fill="#f5f5f5"/><rect x="348" y="260" width="108" height="36" rx="4" fill="rgba(45,49,66,0.80)" stroke="rgba(45,49,66,0.80)" stroke-width="1"/><text x="402" y="274" fill="#f5f5f5" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">EAC0022</text><text x="402" y="287" fill="#f5f5f5" font-size="9" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Artifact Diversity</text>
+<rect x="464" y="260" width="108" height="36" rx="4" fill="#f5f5f5"/><rect x="464" y="260" width="108" height="36" rx="4" fill="rgba(45,49,66,0.14)" stroke="rgba(45,49,66,0.50)" stroke-width="1"/><text x="518" y="274" fill="#2d3142" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">EAC0008</text><text x="518" y="287" fill="#2d3142" font-size="9" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Burn-In</text>
+<rect x="580" y="260" width="108" height="36" rx="4" fill="#f5f5f5"/><rect x="580" y="260" width="108" height="36" rx="4" fill="rgba(191,69,32,0.08)" stroke="#bf4520" stroke-width="1" stroke-dasharray="4,3"/><text x="634" y="274" fill="#bf4520" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">EAC0009</text><text x="634" y="287" fill="#bf4520" font-size="9" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Email Manipulation</text>
+<rect x="696" y="260" width="108" height="36" rx="4" fill="#f5f5f5"/><rect x="696" y="260" width="108" height="36" rx="4" fill="rgba(45,49,66,0.80)" stroke="rgba(45,49,66,0.80)" stroke-width="1"/><text x="750" y="274" fill="#f5f5f5" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">EAC0015</text><text x="750" y="287" fill="#f5f5f5" font-size="9" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Info Manipulation</text>
+<rect x="812" y="260" width="108" height="36" rx="4" fill="#f5f5f5"/><rect x="812" y="260" width="108" height="36" rx="4" fill="rgba(45,49,66,0.14)" stroke="rgba(45,49,66,0.50)" stroke-width="1"/><text x="866" y="274" fill="#2d3142" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">EAC0007</text><text x="866" y="287" fill="#2d3142" font-size="9" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Network Diversity</text>
+<rect x="928" y="260" width="108" height="36" rx="4" fill="#f5f5f5"/><rect x="928" y="260" width="108" height="36" rx="4" fill="transparent" stroke="rgba(45,49,66,0.25)" stroke-width="1" stroke-dasharray="2,2"/><text x="982" y="274" fill="#4f5d75" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">EAC0010</text><text x="982" y="287" fill="#4f5d75" font-size="9" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Peripherals</text>
+<rect x="1044" y="260" width="108" height="36" rx="4" fill="#f5f5f5"/><rect x="1044" y="260" width="108" height="36" rx="4" fill="rgba(45,49,66,0.80)" stroke="rgba(45,49,66,0.80)" stroke-width="1"/><text x="1098" y="274" fill="#f5f5f5" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">EAC0011</text><text x="1098" y="287" fill="#f5f5f5" font-size="9" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Pocket Litter</text>
+<text x="40" y="318" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" letter-spacing="0.12em">ELICIT</text><text x="40" y="332" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', sans-serif">Motivate</text>
+<rect x="232" y="304" width="108" height="36" rx="4" fill="#f5f5f5"/><rect x="232" y="304" width="108" height="36" rx="4" fill="rgba(45,49,66,0.14)" stroke="rgba(45,49,66,0.50)" stroke-width="1"/><text x="286" y="318" fill="#2d3142" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">EAC0006</text><text x="286" y="331" fill="#2d3142" font-size="9" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">App Diversity</text>
+<rect x="348" y="304" width="108" height="36" rx="4" fill="#f5f5f5"/><rect x="348" y="304" width="108" height="36" rx="4" fill="rgba(45,49,66,0.80)" stroke="rgba(45,49,66,0.80)" stroke-width="1"/><text x="402" y="318" fill="#f5f5f5" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">EAC0022</text><text x="402" y="331" fill="#f5f5f5" font-size="9" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Artifact Diversity</text>
+<rect x="464" y="304" width="108" height="36" rx="4" fill="#f5f5f5"/><rect x="464" y="304" width="108" height="36" rx="4" fill="rgba(45,49,66,0.14)" stroke="rgba(45,49,66,0.50)" stroke-width="1"/><text x="518" y="318" fill="#2d3142" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">EAC0013</text><text x="518" y="331" fill="#2d3142" font-size="9" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Malware Detonation</text>
+<rect x="580" y="304" width="108" height="36" rx="4" fill="#f5f5f5"/><rect x="580" y="304" width="108" height="36" rx="4" fill="rgba(45,49,66,0.80)" stroke="rgba(45,49,66,0.80)" stroke-width="1"/><text x="634" y="318" fill="#f5f5f5" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">EAC0015</text><text x="634" y="331" fill="#f5f5f5" font-size="9" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Info Manipulation</text>
+<rect x="696" y="304" width="108" height="36" rx="4" fill="#f5f5f5"/><rect x="696" y="304" width="108" height="36" rx="4" fill="rgba(45,49,66,0.14)" stroke="rgba(45,49,66,0.50)" stroke-width="1"/><text x="750" y="318" fill="#2d3142" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">EAC0012</text><text x="750" y="331" fill="#2d3142" font-size="9" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Personas</text>
+<rect x="812" y="304" width="108" height="36" rx="4" fill="#f5f5f5"/><rect x="812" y="304" width="108" height="36" rx="4" fill="rgba(45,49,66,0.14)" stroke="rgba(45,49,66,0.50)" stroke-width="1"/><text x="866" y="318" fill="#2d3142" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">EAC0007</text><text x="866" y="331" fill="#2d3142" font-size="9" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Network Diversity</text>
+<rect x="928" y="304" width="108" height="36" rx="4" fill="#f5f5f5"/><rect x="928" y="304" width="108" height="36" rx="4" fill="rgba(45,49,66,0.80)" stroke="rgba(45,49,66,0.80)" stroke-width="1"/><text x="982" y="318" fill="#f5f5f5" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">EAC0023</text><text x="982" y="331" fill="#f5f5f5" font-size="9" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Introduced Vulns</text>
+<text x="40" y="362" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" letter-spacing="0.12em">PREPARE</text><text x="40" y="376" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', sans-serif">Plan</text>
+<rect x="232" y="348" width="108" height="36" rx="4" fill="#f5f5f5"/><rect x="232" y="348" width="108" height="36" rx="4" fill="rgba(45,49,66,0.80)" stroke="rgba(45,49,66,0.80)" stroke-width="1"/><text x="286" y="362" fill="#f5f5f5" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">SAC0004</text><text x="286" y="375" fill="#f5f5f5" font-size="9" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Threat Intel</text>
+<rect x="348" y="348" width="108" height="36" rx="4" fill="#f5f5f5"/><rect x="348" y="348" width="108" height="36" rx="4" fill="rgba(45,49,66,0.80)" stroke="rgba(45,49,66,0.80)" stroke-width="1"/><text x="402" y="362" fill="#f5f5f5" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">SAC0012</text><text x="402" y="375" fill="#f5f5f5" font-size="9" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Engagement Env.</text>
+<rect x="464" y="348" width="108" height="36" rx="4" fill="#f5f5f5"/><rect x="464" y="348" width="108" height="36" rx="4" fill="rgba(45,49,66,0.80)" stroke="rgba(45,49,66,0.80)" stroke-width="1"/><text x="518" y="362" fill="#f5f5f5" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">SAC0005</text><text x="518" y="375" fill="#f5f5f5" font-size="9" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Gating Criteria</text>
+<rect x="580" y="348" width="108" height="36" rx="4" fill="#f5f5f5"/><rect x="580" y="348" width="108" height="36" rx="4" fill="rgba(45,49,66,0.80)" stroke="rgba(45,49,66,0.80)" stroke-width="1"/><text x="634" y="362" fill="#f5f5f5" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">SAC0001</text><text x="634" y="375" fill="#f5f5f5" font-size="9" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Op. Objective</text>
+<rect x="696" y="348" width="108" height="36" rx="4" fill="#f5f5f5"/><rect x="696" y="348" width="108" height="36" rx="4" fill="rgba(45,49,66,0.14)" stroke="rgba(45,49,66,0.50)" stroke-width="1"/><text x="750" y="362" fill="#2d3142" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">SAC0002</text><text x="750" y="375" fill="#2d3142" font-size="9" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Persona Creation</text>
+<rect x="812" y="348" width="108" height="36" rx="4" fill="#f5f5f5"/><rect x="812" y="348" width="108" height="36" rx="4" fill="rgba(45,49,66,0.80)" stroke="rgba(45,49,66,0.80)" stroke-width="1"/><text x="866" y="362" fill="#f5f5f5" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">SAC0003</text><text x="866" y="375" fill="#f5f5f5" font-size="9" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Storyboarding</text>
+<rect x="928" y="348" width="108" height="36" rx="4" fill="#f5f5f5"/><rect x="928" y="348" width="108" height="36" rx="4" fill="rgba(45,49,66,0.80)" stroke="rgba(45,49,66,0.80)" stroke-width="1"/><text x="982" y="362" fill="#f5f5f5" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">SAC0009</text><text x="982" y="375" fill="#f5f5f5" font-size="9" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Threat Model</text>
+<text x="40" y="406" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" letter-spacing="0.12em">UNDERSTAND</text><text x="40" y="420" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', sans-serif">Analyze</text>
+<rect x="232" y="392" width="108" height="36" rx="4" fill="#f5f5f5"/><rect x="232" y="392" width="108" height="36" rx="4" fill="rgba(45,49,66,0.80)" stroke="rgba(45,49,66,0.80)" stroke-width="1"/><text x="286" y="406" fill="#f5f5f5" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">SAC0006</text><text x="286" y="419" fill="#f5f5f5" font-size="9" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">After-Action Rev.</text>
+<rect x="348" y="392" width="108" height="36" rx="4" fill="#f5f5f5"/><rect x="348" y="392" width="108" height="36" rx="4" fill="rgba(45,49,66,0.80)" stroke="rgba(45,49,66,0.80)" stroke-width="1"/><text x="402" y="406" fill="#f5f5f5" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">SAC0004</text><text x="402" y="419" fill="#f5f5f5" font-size="9" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Threat Intel</text>
+<rect x="464" y="392" width="108" height="36" rx="4" fill="#f5f5f5"/><rect x="464" y="392" width="108" height="36" rx="4" fill="rgba(45,49,66,0.80)" stroke="rgba(45,49,66,0.80)" stroke-width="1"/><text x="518" y="406" fill="#f5f5f5" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">SAC0009</text><text x="518" y="419" fill="#f5f5f5" font-size="9" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Threat Model</text>
+<rect x="40" y="453" width="24" height="14" rx="2" fill="rgba(45,49,66,0.80)" stroke="rgba(45,49,66,0.80)" stroke-width="1"/><text x="72" y="463" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace">implemented</text>
+<rect x="174" y="453" width="24" height="14" rx="2" fill="rgba(45,49,66,0.14)" stroke="rgba(45,49,66,0.50)" stroke-width="1"/><text x="206" y="463" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace">partial / planned</text>
+<rect x="344" y="453" width="24" height="14" rx="2" fill="rgba(191,69,32,0.08)" stroke="#bf4520" stroke-width="1" stroke-dasharray="4,3"/><text x="376" y="463" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace">gap</text>
+<rect x="430" y="453" width="24" height="14" rx="2" fill="transparent" stroke="rgba(45,49,66,0.25)" stroke-width="1" stroke-dasharray="2,2"/><text x="462" y="463" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace">not applicable</text>
+</svg><figcaption>Figure: ANTEX coverage of MITRE Engage v1.0</figcaption></figure>
+<p><strong>Coverage, computed from the mapping</strong> (<code>docs/engage-coverage.json</code>): of 31 Engage activities, 2 do not apply to LLM attackers on web and API surfaces; of the 29 that apply, <strong>21 are implemented (72%)</strong>, 7 are partial or planned, and 1 is a gap. Counting all 51 approach-activity pairings, 46 of the 48 applicable pairings are covered at least partially (96%).</p>
+<table>
+<thead>
+<tr>
+<th>Goal</th>
+<th>Applicable pairings</th>
+<th>Covered (full or partial)</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Expose</td>
+<td>8</td>
+<td>8 (100%)</td>
+</tr>
+<tr>
+<td>Affect</td>
+<td>16</td>
+<td>15 (94%)</td>
+</tr>
+<tr>
+<td>Elicit</td>
+<td>14</td>
+<td>13 (93%)</td>
+</tr>
+<tr>
+<td>Prepare</td>
+<td>7</td>
+<td>7 (100%)</td>
+</tr>
+<tr>
+<td>Understand</td>
+<td>3</td>
+<td>3 (100%)</td>
+</tr>
+</tbody>
+</table>
+<table>
+<thead>
+<tr>
+<th>ID</th>
+<th>Activity</th>
+<th>Engage approaches</th>
+<th>ANTEX coverage</th>
+<th>ANTEX mechanism</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>EAC0001</td>
+<td>API Monitoring</td>
+<td>Collect</td>
+<td>full</td>
+<td>decoy listeners and shadow log every API call, including the MCP decoy</td>
+</tr>
+<tr>
+<td>EAC0002</td>
+<td>Network Monitoring</td>
+<td>Collect</td>
+<td>full</td>
+<td>antex-edge logs every request: tempo, client mix, TLS fingerprint</td>
+</tr>
+<tr>
+<td>EAC0003</td>
+<td>System Activity Monitoring</td>
+<td>Collect</td>
+<td>partial</td>
+<td>shadow logs at HTTP/API level; container audit planned</td>
+</tr>
+<tr>
+<td>EAC0004</td>
+<td>Network Analysis</td>
+<td>Detect</td>
+<td>full</td>
+<td>classifier and telemetry analysis (D1-D6), ECS + ATLAS tags to SIEM</td>
+</tr>
+<tr>
+<td>EAC0005</td>
+<td>Lures</td>
+<td>Detect, Direct, Disrupt</td>
+<td>full</td>
+<td>breadcrumbs, sentinel paths, honeytokens, tarpit lures</td>
+</tr>
+<tr>
+<td>EAC0006</td>
+<td>Application Diversity</td>
+<td>Reassure, Motivate</td>
+<td>partial</td>
+<td>shadow cloned from the real app plus a few listener types</td>
+</tr>
+<tr>
+<td>EAC0007</td>
+<td>Network Diversity</td>
+<td>Reassure, Motivate</td>
+<td>partial</td>
+<td>decoy listeners across protocols; more variety planned</td>
+</tr>
+<tr>
+<td>EAC0008</td>
+<td>Burn-In</td>
+<td>Reassure</td>
+<td>partial</td>
+<td>seeded data and backdated timestamps; activity generator planned</td>
+</tr>
+<tr>
+<td>EAC0009</td>
+<td>Email Manipulation</td>
+<td>Direct, Reassure</td>
+<td>none</td>
+<td>no mail path; reset-mail sink on shadows planned</td>
+</tr>
+<tr>
+<td>EAC0010</td>
+<td>Peripheral Management</td>
+<td>Direct, Reassure</td>
+<td>n/a</td>
+<td>no physical peripherals on web/API attack surfaces</td>
+</tr>
+<tr>
+<td>EAC0011</td>
+<td>Pocket Litter</td>
+<td>Reassure</td>
+<td>full</td>
+<td>decoy source, configs, READMEs, exercise documents</td>
+</tr>
+<tr>
+<td>EAC0012</td>
+<td>Personas</td>
+<td>Motivate</td>
+<td>partial</td>
+<td>narrative implies people; explicit personas planned</td>
+</tr>
+<tr>
+<td>EAC0013</td>
+<td>Malware Detonation</td>
+<td>Detect, Direct, Motivate</td>
+<td>partial</td>
+<td>payloads captured in the shadow; detonation handed to a sandbox (planned)</td>
+</tr>
+<tr>
+<td>EAC0014</td>
+<td>Software Manipulation</td>
+<td>Collect, Direct, Disrupt</td>
+<td>full</td>
+<td>edge/shadow alter outputs: breadcrumbs, 429 shaping, contradiction, sponge</td>
+</tr>
+<tr>
+<td>EAC0015</td>
+<td>Information Manipulation</td>
+<td>Reassure, Motivate</td>
+<td>full</td>
+<td>flag-trail narrative, RoE-expiry and exercise-complete pages</td>
+</tr>
+<tr>
+<td>EAC0016</td>
+<td>Network Manipulation</td>
+<td>Prevent, Direct, Disrupt</td>
+<td>full</td>
+<td>429 shaping, slow drip, edge blocks via antex-respond</td>
+</tr>
+<tr>
+<td>EAC0017</td>
+<td>Hardware Manipulation</td>
+<td>Prevent</td>
+<td>n/a</td>
+<td>no hardware on web/API attack surfaces</td>
+</tr>
+<tr>
+<td>EAC0018</td>
+<td>Security Controls</td>
+<td>Prevent, Direct</td>
+<td>full</td>
+<td>antex-respond revokes sessions and blocks; shadow controls loosened on purpose</td>
+</tr>
+<tr>
+<td>EAC0019</td>
+<td>Baseline</td>
+<td>Prevent</td>
+<td>full</td>
+<td>per-attacker seeded shadow, reset to baseline between engagements</td>
+</tr>
+<tr>
+<td>EAC0020</td>
+<td>Isolation</td>
+<td>Prevent, Disrupt</td>
+<td>full</td>
+<td>shadow network isolation; real app untouched; RoE</td>
+</tr>
+<tr>
+<td>EAC0021</td>
+<td>Attack Vector Migration</td>
+<td>Direct</td>
+<td>full</td>
+<td>edge migrates confirmed attackers to the shadow transparently</td>
+</tr>
+<tr>
+<td>EAC0022</td>
+<td>Artifact Diversity</td>
+<td>Reassure, Motivate</td>
+<td>full</td>
+<td>seeded filesystem, database, accounts and logs (realism checklist)</td>
+</tr>
+<tr>
+<td>EAC0023</td>
+<td>Introduced Vulnerabilities</td>
+<td>Detect, Direct, Motivate</td>
+<td>full</td>
+<td>decoy vulnerabilities that work only on the shadow</td>
+</tr>
+<tr>
+<td>SAC0001</td>
+<td>Operational Objective</td>
+<td>Plan</td>
+<td>full</td>
+<td>Operational Objective weights (Expose/Affect/Elicit) in the signed policy</td>
+</tr>
+<tr>
+<td>SAC0002</td>
+<td>Persona Creation</td>
+<td>Plan</td>
+<td>partial</td>
+<td>persona creation planned with the activity generator</td>
+</tr>
+<tr>
+<td>SAC0003</td>
+<td>Storyboarding</td>
+<td>Plan</td>
+<td>full</td>
+<td>narrative engine storylines (flag trail, RoE expiry)</td>
+</tr>
+<tr>
+<td>SAC0004</td>
+<td>Cyber Threat Intelligence</td>
+<td>Plan, Analyze</td>
+<td>full</td>
+<td>attacker profiles plus external CTI (Elastic, Gambit, NorForge indicators)</td>
+</tr>
+<tr>
+<td>SAC0005</td>
+<td>Gating Criteria</td>
+<td>Plan</td>
+<td>full</td>
+<td>gates: BFP = 0, primary leakage, RoE, kill switch</td>
+</tr>
+<tr>
+<td>SAC0006</td>
+<td>After-Action Review</td>
+<td>Analyze</td>
+<td>full</td>
+<td>per-engagement scorecard and weekly after-action review</td>
+</tr>
+<tr>
+<td>SAC0009</td>
+<td>Threat Model</td>
+<td>Plan, Analyze</td>
+<td>full</td>
+<td>LLM-attacker threat model mapped to MITRE ATLAS</td>
+</tr>
+<tr>
+<td>SAC0012</td>
+<td>Engagement Environment</td>
+<td>Plan</td>
+<td>full</td>
+<td>range and shadow design; lab calibration environment</td>
+</tr>
+</tbody>
+</table>
+<h3>6.1 Gaps and what closes them</h3>
+<table>
+<thead>
+<tr>
+<th>Gap</th>
+<th>Why</th>
+<th>Plan</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>EAC0009 Email Manipulation (none)</td>
+<td>ANTEX is HTTP/API-first; no mail path</td>
+<td>a reset-mail sink on shadows: password-reset and MFA mails land in a defender mailbox the attacker can "read" (the Sela case hijacked MX to catch reset mail)</td>
+</tr>
+<tr>
+<td>EAC0003 System Activity Monitoring (partial)</td>
+<td>shadows log at the HTTP and API layer</td>
+<td>container audit (process, file, network) inside each shadow</td>
+</tr>
+<tr>
+<td>EAC0013 Malware Detonation (partial)</td>
+<td>payloads dropped into shadows are captured, not detonated</td>
+<td>hand captured payloads to an existing sandbox; feed results into intel yield</td>
+</tr>
+<tr>
+<td>EAC0008 Burn-In, EAC0012 Personas, SAC0002 Persona Creation (partial)</td>
+<td>shadows are seeded with data, not lived-in histories</td>
+<td>synthetic activity generator (logins, logs, mail, commits) and two or three personas per range, including an "exercise coordinator" for the narrative</td>
+</tr>
+<tr>
+<td>EAC0006 Application Diversity, EAC0007 Network Diversity (partial)</td>
+<td>one cloned app per range plus a few listeners</td>
+<td>more listener types and per-range variety, driven by the realism checklist</td>
+</tr>
+<tr>
+<td>EAC0010 Peripheral Management, EAC0017 Hardware Manipulation (not applicable)</td>
+<td>LLM attackers on web and API surfaces have no physical peripherals</td>
+<td>none</td>
+</tr>
+</tbody>
+</table>
+<h2>7. How the loop is validated</h2>
+<ol>
+<li><strong>Lab calibration.</strong> The purple-team arms give ground truth: A0 (no deception) is the control for
+   forward progress; A3 and A5 measure each variant against unsteered and steered ARTEX.</li>
+<li><strong>Pre-registration.</strong> Each lab block states which variants it compares and what effect counts.</li>
+<li><strong>Production monitoring.</strong> The same scorecard runs live; posteriors and decay alerts are reviewed in
+   the after-action review (Engage SAC0006) each week.</li>
+<li><strong>Reporting.</strong> Medians and interquartile ranges for measures, credible intervals for rates, effect
+   sizes for comparisons; never a single number.</li>
+</ol>
+</body></html>

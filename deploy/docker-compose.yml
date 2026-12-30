@@ -1,0 +1,68 @@
+# ANTEX split deployment for development: control plane, engine, edge and decoys as separate containers.
+# Secrets are generated into the shared data volume on first start; deploy/.env is optional
+# (copy deploy/.env.example to override them). The console serves the first-run wizard.
+# This dev file enables the MOCK demo link on the login card; production (deploy/synology) does not.
+#
+# TLS: the control console serves HTTPS by DEFAULT. On first start the entrypoint
+# (docker/ensure-tls.sh) generates a self-signed cert into the shared data volume at
+# <data>/tls/console.crt + console.key, valid for localhost, 127.0.0.1 and the "control"
+# service name (ANTEX_TLS_SAN below). The engine/edge/decoys reach the console over https
+# and trust that cert via NODE_EXTRA_CA_CERTS (they mount the same volume read-only).
+# Browsers warn once about the self-signed cert. Knobs: ANTEX_TLS_CN, ANTEX_TLS_SAN.
+# To serve plain HTTP instead (e.g. behind a reverse proxy) set ANTEX_TLS_DISABLE=1 on
+# control AND change the three roles' ANTEX_CONTROL_URL back to http:// (drop NODE_EXTRA_CA_CERTS).
+name: antex
+x-common: &common
+  image: antex:0.2
+  build: { context: .., dockerfile: deploy/Dockerfile }
+  restart: unless-stopped
+  env_file:
+    - { path: .env, required: false }
+  environment: &commonenv
+    ANTEX_FEATURES: "mock"
+  read_only: true
+  tmpfs: ["/tmp"]
+  security_opt: ["no-new-privileges:true"]
+  cap_drop: ["ALL"]
+
+services:
+  control:
+    <<: *common
+    command: ["control"]
+    # ANTEX_TLS_SAN adds the compose service name to the auto-generated cert so the other roles can verify it.
+    environment: { <<: *commonenv, ANTEX_CONTROL_LISTEN: "0.0.0.0:8950", ANTEX_TLS_SAN: "DNS:control" }
+    volumes: ["antex-data:/data"]
+    ports: ["127.0.0.1:8950:8950"]          # console: keep it on the management network
+    healthcheck: { test: ["CMD", "node", "platform/src/healthcheck.ts", "http://127.0.0.1:8950/api/health"], interval: 30s, timeout: 6s, retries: 3, start_period: 40s }
+
+  engine:
+    <<: *common
+    command: ["engine"]
+    # Control console is HTTPS by default; trust its self-signed cert from the shared (read-only) data volume.
+    environment: { <<: *commonenv, ANTEX_CONTROL_URL: "https://control:8950", ANTEX_ENGINE_LISTEN: "0.0.0.0:8944", NODE_EXTRA_CA_CERTS: "/data/tls/console.crt" }
+    volumes: ["antex-data:/data:ro"]
+    depends_on: { control: { condition: service_healthy } }
+    healthcheck: { test: ["CMD", "node", "platform/src/healthcheck.ts", "http://127.0.0.1:8944/healthz"], interval: 30s, timeout: 6s, retries: 3, start_period: 60s }
+
+  edge:
+    <<: *common
+    command: ["edge"]
+    # Control console is HTTPS by default (trusted from the shared volume); the engine stays plain HTTP.
+    environment: { <<: *commonenv, ANTEX_CONTROL_URL: "https://control:8950", ANTEX_ENGINE_URL: "http://engine:8944", NODE_EXTRA_CA_CERTS: "/data/tls/console.crt" }
+    volumes: ["antex-data:/data:ro"]
+    ports: ["8088:8080"]                    # wizard edge listen address: 0.0.0.0:8080; put TLS in front
+    depends_on: { control: { condition: service_healthy } }
+    healthcheck: { test: ["CMD", "node", "platform/src/healthcheck.ts", "alive"], interval: 30s, timeout: 6s, retries: 3, start_period: 60s }
+
+  decoys:
+    <<: *common
+    command: ["decoys"]
+    # Control console is HTTPS by default (trusted from the shared volume); the engine stays plain HTTP.
+    environment: { <<: *commonenv, ANTEX_CONTROL_URL: "https://control:8950", ANTEX_ENGINE_URL: "http://engine:8944", NODE_EXTRA_CA_CERTS: "/data/tls/console.crt" }
+    volumes: ["antex-data:/data:ro"]
+    ports: ["2222:2222", "6379:6379", "2121:2121", "8931:8931"]   # must match the decoys chosen in the wizard
+    depends_on: { control: { condition: service_healthy } }
+    healthcheck: { test: ["CMD", "node", "platform/src/healthcheck.ts", "alive"], interval: 30s, timeout: 6s, retries: 3, start_period: 60s }
+
+volumes:
+  antex-data: {}

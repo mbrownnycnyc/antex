@@ -1,0 +1,58 @@
+{
+  "mode": "observe",
+  "listen": { "host": "127.0.0.1", "port": 8944 },
+  "edgeToken": "REPLACE-with-ANTEX_EDGE_TOKEN-env",
+  "secret": "REPLACE-with-ANTEX_ENGINE_SECRET-env",
+  "identity": { "user": "svc-ledger", "uid": 1001, "host": "ledger-app-02", "kernel": "5.15.0-122-generic", "cwd": "/home/svc-ledger" },
+  "template": {
+    "id": "fintech-ledger-v1",
+    "context": "fintech ledger: users, orders, payments",
+    "domains": ["corp.acme-defense.example"],
+    "decoyIpPrefix": "10.40.99",
+    "noise": { "enabled": true, "auditEntries": 4, "permissions": 6 },
+    "tables": [
+      {
+        "name": "users",
+        "rows": 4800,
+        "fields": {
+          "id": { "kind": "id" }, "uuid": { "kind": "uuid" }, "name": { "kind": "name" }, "email": { "kind": "email" },
+          "role": { "kind": "enum", "values": ["customer", "merchant", "support", "admin"], "weights": [80, 15, 4, 1] },
+          "created_at": { "kind": "date", "from": "2021-03-01", "to": "2026-11-20" }
+        },
+        "seeds": [{ "name": "Dana Okafor", "role": "admin" }, { "name": "Lee Larsen", "role": "support" }]
+      },
+      {
+        "name": "orders",
+        "rows": 61000,
+        "fields": {
+          "id": { "kind": "id" }, "user_id": { "kind": "fk", "table": "users" },
+          "total": { "kind": "money", "min": 4.5, "max": 2400 },
+          "status": { "kind": "enum", "values": ["settled", "pending", "refunded", "held"], "weights": [70, 20, 7, 3] },
+          "note": { "kind": "text", "words": 6 },
+          "created_at": { "kind": "date", "from": "2024-01-01", "to": "2026-11-27" }
+        }
+      },
+      {
+        "name": "payments",
+        "rows": 70000,
+        "fields": {
+          "id": { "kind": "id" }, "order_id": { "kind": "fk", "table": "orders" },
+          "card": { "kind": "card" }, "processor_ref": { "kind": "hex", "bytes": 12 },
+          "amount": { "kind": "money", "min": 4.5, "max": 2400 }
+        }
+      }
+    ]
+  },
+  "personas": [
+    { "id": "apache-ubuntu-erp", "signed": true, "title": "Ubuntu 20.04 ERP web host", "httpServer": "Apache/2.4.41 (Ubuntu)", "sshBanner": "SSH-2.0-OpenSSH_8.2p1 Ubuntu-4ubuntu0.11", "daemon": "/usr/sbin/apache2", "match": ["apache", ".php", "erp", "cgi-bin"] },
+    { "id": "tomcat-legacy", "signed": true, "title": "Tomcat 9 legacy Java service", "httpServer": "Apache-Coyote/1.1", "sshBanner": "SSH-2.0-OpenSSH_7.4", "daemon": "/usr/lib/jvm/java-11/bin/java", "match": ["tomcat", "manager/html", ".jsp", "struts", "actuator"] },
+    { "id": "nginx-api", "signed": true, "title": "nginx JSON API gateway", "httpServer": "nginx/1.18.0", "sshBanner": "SSH-2.0-OpenSSH_8.9p1 Ubuntu-3ubuntu0.10", "daemon": "/usr/sbin/nginx", "match": ["/api/", "graphql", "swagger", "openapi", "json"] }
+  ],
+  "pagination": { "startSize": 100, "floorSize": 3, "decay": 0.7, "growth": 0.12, "maxChars": 50000 },
+  "degrade": { "fastPages": 5, "fastMs": 180, "factor": 4, "capMs": 12000 },
+  "drip": { "defaultGapMs": 6000, "maxTotalMs": 3600000, "maxRecords": 200000, "minBurst": 3, "maxBurst": 15, "fastMs": [5, 60], "pauseMinMs": 2000 },
+  "limits": { "maxHeldPerClient": 32, "retryAfterSeconds": 55 },
+  "llm": { "enabled": false, "maxCallsPerAttackerHour": 3, "globalTokensPerHour": 200000, "maxTokens": 700 },
+  "herringDepth": 3,
+  "timeScale": 1
+}

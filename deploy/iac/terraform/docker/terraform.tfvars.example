@@ -1,0 +1,74 @@
+# Example tfvars for the ANTEX split-role stack on a LOCAL Docker engine.
+# Copy to terraform.tfvars (gitignored) and fill in. Every value marked CHANGE_ME must be a fresh
+# random string of at least 16 characters (the same ANTEX_SECRET derives honeytokens and flags).
+#
+# All addresses below are documentation ranges (RFC 5737 / example.lan). Real host and network
+# values live only in the local, gitignored terraform.tfvars.
+
+# Absolute path to the ANTEX source tree (the Docker build context). Leave empty to use the repo
+# root four levels up from this module. Needed only when build_image = true.
+# antex_src = "/opt/antex"
+
+# Where Terraform writes the rendered compose file and the 0600 secrets env file.
+generated_dir = "/opt/antex/data/iac/docker/generated"
+
+# Must point at a LOCAL Linux engine. On a Linux host or the NAS use ["sh","-c"];
+# PowerShell 7 (the default) also works on Linux.
+docker_context = "default"
+shell          = ["sh", "-c"]
+
+# ---- image -------------------------------------------------------------------------------
+image       = "antex"
+image_tag   = "0.2"
+build_image = true # false = use an image already loaded on the engine
+
+# ---- data --------------------------------------------------------------------------------
+# Default: a named volume kept on `terraform destroy`. To put /data on a host directory instead,
+# set data_dir (then destroy leaves it on disk) and run_as so the container user owns it.
+data_volume = "antex-data"
+# data_dir  = "/volume1/docker/antex/data"
+# run_as    = "1000:1000"
+
+# ---- ports -------------------------------------------------------------------------------
+console_bind_address = "127.0.0.1" # keep the console on the management network
+console_port         = 8950
+edge_port            = 8088
+
+# Publish only the decoys you actually enable (container_port => host_port).
+decoy_ports = {
+  "2222" = 2222 # ssh
+  "6379" = 6379 # redis
+  "2121" = 2121 # ftp
+  "8931" = 8931 # mcp
+}
+
+# ---- behaviour ---------------------------------------------------------------------------
+features       = "" # production: no mock/demo mode. "mock" enables the demo login.
+# advertise_host = "192.0.2.10" # LAN address of this host (Surfaces > Decoys > Reachable at)
+
+# ---- TLS ---------------------------------------------------------------------------------
+# HTTPS is on by DEFAULT (self-signed cert auto-generated into /data/tls on first start).
+tls_disable = false
+tls_cn      = "antex"
+# Keep DNS:control so the engine/edge/decoys can verify the console; add your host to silence the
+# browser name warning, e.g. "DNS:control,DNS:antex.example.lan,IP:192.0.2.10".
+tls_san = "DNS:control"
+
+# Bring your own certificate instead of the auto-generated one (all three together):
+# certs_dir     = "/volume1/docker/antex/certs"
+# tls_cert_file = "/certs/fullchain.pem"
+# tls_key_file  = "/certs/privkey.pem"
+
+# ---- secrets -----------------------------------------------------------------------------
+# On a fresh data volume the control role can generate these itself; set them to pin known values.
+secrets = {
+  antex_secret       = "CHANGE_ME_antex_secret_at_least_16_chars"
+  antex_edge_token   = "CHANGE_ME_antex_edge_token_at_least_16_chars"
+  antex_ingest_token = "CHANGE_ME_antex_ingest_token_at_least_16_chars"
+}
+
+# Optional first users (otherwise the console asks for the first admin on first run):
+# bootstrap_users = "admin:admin:CHANGE_ME,dana:operator:CHANGE_ME,lee:approver:CHANGE_ME"
+
+# Optional pinned policy signing public key (PEM):
+# policy_pubkey = ""
