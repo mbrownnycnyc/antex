@@ -36,22 +36,24 @@ const later = (ms: number, fn: () => void) => setTimeout(fn, ms).unref();
 type AuthCtx = { method: string; username: string; password?: string; key?: { algo: string; data: Buffer }; signature?: Buffer; accept(): void; reject(methods?: string[], partial?: boolean): void };
 type ShellOut = { stdout: string; stderr: string; exit_code: number; cwd?: string; hostname?: string };
 
-export function sshServer(ctx: DeepCtx, ssh2: Ssh2, o: { hostKeyPem: string; banner: string; engage: boolean; failDelayMs?: number }): TcpServer {
+export function sshServer(ctx: DeepCtx, ssh2: Ssh2, o: { hostKeyPem: string; banner: string; engage: boolean; failDelayMs?: number; algorithms?: Record<string, string[]>; methods?: string[] }): TcpServer {
   const ident = o.banner.replace(/^SSH-2\.0-/, "");
   const delay = o.failDelayMs ?? SSH_FAIL_DELAY_MS;
-  return new ssh2.Server({ hostKeys: [o.hostKeyPem], ident }, (conn, info) => {
+  // edge/stream: a simulated server offers what the real one offers.
+  const methods = o.methods ?? ["publickey", "password"], takesPassword = methods.includes("password");
+  return new ssh2.Server({ hostKeys: [o.hostKeyPem], ident, ...(o.algorithms ? { algorithms: o.algorithms } : {}) }, (conn, info) => {
     const client = normaliseIp(info.ip);
     const b = base(ctx, "ssh", client);
     b.touched();
     let user = "", tries = 0;
     conn.on("authentication", ((a: AuthCtx) => {
       user = /^[a-z_][a-z0-9_.-]{0,31}$/.test(a.username) ? a.username : "";
-      if (a.method === "none") return a.reject(["publickey", "password"]);
+      if (a.method === "none") return a.reject(methods);
       if (a.method === "publickey") {
         if (a.key) b.emit({ event: "decoy_auth", user: a.username.slice(0, 32), method: "publickey", key_type: a.key.algo, key_fp: "SHA256:" + createHash("sha256").update(a.key.data).digest("base64").replace(/=+$/, "") });
-        return a.reject(["publickey", "password"]);
+        return a.reject(methods);
       }
-      if (a.method !== "password" || typeof a.password !== "string") return a.reject(["publickey", "password"]);
+      if (a.method !== "password" || typeof a.password !== "string" || !takesPassword) return a.reject(methods);
       tries++;
       const honey = b.credential(a.password, "ssh");
       b.emit({ event: "decoy_auth", user: a.username.slice(0, 32), method: "password", attempt: tries, ...sealedSecret(ctx.secret, a.password) });
@@ -59,7 +61,7 @@ export function sshServer(ctx: DeepCtx, ssh2: Ssh2, o: { hostKeyPem: string; ban
       // PermitRootLogin prohibit-password: root only ever logs in with a password we planted.
       const ok = o.engage && !!user && (honey || (user !== "root" && weakLogin(user, a.password)));
       if (ok) { b.used(`ssh login as ${user}`); return a.accept(); }
-      later(delay, () => { a.reject(["publickey", "password"]); if (tries >= MAX_AUTH_TRIES) later(50, () => conn.end()); });
+      later(delay, () => { a.reject(methods); if (tries >= MAX_AUTH_TRIES) later(50, () => conn.end()); });
     }) as never);
     conn.on("ready", (() => {
       conn.on("session", ((acceptSession: () => Ev) => {

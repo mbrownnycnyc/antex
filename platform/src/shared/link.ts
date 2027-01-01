@@ -3,7 +3,7 @@
 import type { AntexEvent } from "./events.ts";
 import type { Hub, SyncState } from "../control/hub.ts";
 
-export type Cursor = { promotions: number; honeytokens: number };
+export type Cursor = { promotions: number; honeytokens: number; stream?: boolean }; // stream: also the kept state of the stream apps
 export interface Link {
   send(e: AntexEvent): void;
   sync(c: Cursor): Promise<SyncState>;
@@ -62,7 +62,7 @@ export class HttpLink implements Link {
     if (this.q.length) this.timer ??= setTimeout(() => { this.timer = null; void this.flush(); }, ok ? 50 : 2_000);
   }
   async sync(c: Cursor): Promise<SyncState> {
-    const r = await fetch(`${this.url}/api/edge/sync?p=${c.promotions}&h=${c.honeytokens}`, { headers: { authorization: `Bearer ${this.token}` }, signal: AbortSignal.timeout(10_000) });
+    const r = await fetch(`${this.url}/api/edge/sync?p=${c.promotions}&h=${c.honeytokens}${c.stream ? "&s=1" : ""}`, { headers: { authorization: `Bearer ${this.token}` }, signal: AbortSignal.timeout(10_000) });
     if (!r.ok) throw new Error(`sync ${r.status}`);
     return (await r.json()) as SyncState;
   }

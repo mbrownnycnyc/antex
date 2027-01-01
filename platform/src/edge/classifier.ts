@@ -278,6 +278,16 @@ export class Classifier {
     return reason;
   }
 
+  // A connection of a protocol without requests (edge/stream): presence and allowlist, no HTTP signals.
+  touch(id: string): ClientRecord {
+    const r = this.record(id);
+    r.lastSeen = this.now();
+    r.requests++;
+    r.allowlisted = this.isAllowlisted(id, "");
+    if (r.allowlisted && r.state !== "blocked") r.state = "normal";
+    return r;
+  }
+
   // Operator reset: back to normal with a clean window, but not allowlisted, so new signals promote again.
   // `at` identifies the reset: a control-plane restart announces it again and that must not undo later states.
   reset(id: string, at: string): void {

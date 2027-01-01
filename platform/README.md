@@ -100,6 +100,33 @@ behaviour and the hash of a policy without them unchanged.
 | `body_scan_exclude` | none | path prefixes whose request bodies are never classified (chat, wiki, code review: text about attacks is not an attack). Path, query and headers still are; a planted credential in such a body is not seen |
 | `websockets` | `false` | proxy WebSocket upgrades. Messages are not inspected. A blocked client gets 403, a confirmed one (shadow live) 404, and its open sockets are cut within 2 s. Without it the `Upgrade` header is dropped, as before |
 
+## Stream apps: SSH, RDP, mail, SIP
+
+The scheme of `real_origin` chooses the protocol (`src/edge/stream/`, design in `docs/PROTOCOL-FRONTING.md`):
+`ssh`/`sftp`, `rdp`, `smtp` (MX), `submission`, `submissions`, `imap`, `imaps`, `sip` (UDP and TCP). Databases,
+Redis, SMB, MQTT, Telnet and FTP are rejected: close them, and use the port for a decoy.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `calibration` | none | `{cidrs, until}`: where the owner's ARTREKHA run comes from (IPv4, /24 or narrower) and until when. Needed once per app before the simulator is used |
+| `interrogate` | `full` | `off`: the edge never asks the service itself, for origins that must not be touched. The simulator then stays unavailable |
+| `tls` | `passthrough` | mail only. `terminate`: the edge holds the certificate: `ANTEX_TLS_CERT_<APP>`, `ANTEX_TLS_KEY_<APP>` (PEM paths, app name in capitals, `-` as `_`; restart after renewal) |
+| `origin_tls_insecure` | `false` | with `terminate`: accept any certificate from the origin |
+| `proxy_protocol` | none | `v1` or `v2`: tell the origin the client's address. Strongly advised for mail. Postfix: `smtpd_upstream_proxy_protocol = haproxy`; Dovecot: `haproxy = yes` on the listener and `haproxy_trusted_networks` |
+| `accept_proxy_protocol` | `false` | take it from the proxies in `ANTEX_TRUST_XFF`; all others are refused |
+| `normalize` | `enforce` | `observe`: report protocol deviations, change no byte |
+| `require_nla` | `false` | rdp: refuse clients without Network Level Authentication |
+| `auth_failures` | 10 | failed logins in 10 minutes that make a client `suspect` |
+| `max_connections`, `max_connections_per_client` | 2000, 50 | limits. Allowlisted clients are exempt from the second |
+| `idle_timeout_seconds` | none | close silent sessions |
+| `baseline` | 7 days, 50 sessions | `{min_days, min_sessions}` before the baseline reports anything |
+| `shadow_node` | made for the app | decoy node whose persona an SSH or RDP attacker meets |
+
+On the origin: every user arrives from the edge's address. Exempt it in fail2ban and, with OpenSSH 9.8 or
+newer, in `PerSourcePenaltyExemptList`. A PBX needs `force_rport` and symmetric RTP.
+
+Technique `connection_shaping` (state `suspect`): `delay_ms` (2000) and `max_concurrent` (3) for suspects.
+
 ## Release or reset a client
 
 Allowlist (Release) makes an address permanently normal. Reset puts it back to `normal` once, with clean
@@ -156,7 +183,9 @@ learn, respond) and `platform/test/e2e.test.ts` (control + engine + edge + origi
 
 ## Known limits
 
-- No JA4/TLS fingerprints: the edge sees HTTP only (terminate TLS in front, pass JA4 in a header later).
+- No JA4/TLS fingerprints for http apps (terminate TLS in front, pass JA4 in a header later). Stream apps see the ClientHello.
+- Stream apps: SSH and RDP logins are inferred from traffic size. RDP, IMAP, SMTP and SIP were tested against
+  stand-ins, SSH against OpenSSH 10.6; not yet against Windows, Postfix, Dovecot or Asterisk.
 - Edge listeners start from the first signed policy; changing `protected_apps` needs an edge restart.
 - Docker image and compose are written but not built here (no Docker on the build workstation).
 

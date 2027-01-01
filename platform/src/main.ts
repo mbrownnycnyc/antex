@@ -14,7 +14,7 @@ import { tlsFromEnv } from "./shared/tls.ts";
 import { randomBytes } from "node:crypto";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import type { Server } from "node:http";
+import type { Server } from "node:net";
 import { createEngine, type EngineConfig } from "../../engine/src/server.ts";
 import { watchConfig } from "../../engine/src/configFile.ts";
 import { ContainerAudit, inContainer } from "../../engine/src/containerAudit.ts";
@@ -23,6 +23,8 @@ import { GtfoHook, Hub } from "./control/hub.ts";
 import { antexWipeKeep, createControl, type Role } from "./control/server.ts";
 import { applyPendingWipe } from "./control/wipe.ts";
 import { createEdge } from "./edge/edge.ts";
+import { createStreamEdge, type StreamEdge } from "./edge/stream/edge.ts";
+import { createSipRelay } from "./edge/stream/sip.ts";
 import { EdgeRuntime } from "./edge/runtime.ts";
 import { DecoyFleet, type FleetScope } from "./decoys/fleet.ts";
 import { AddressManager } from "./decoys/addresses.ts";
@@ -33,7 +35,7 @@ import { LogShipper } from "./control/logship.ts";
 import { HttpLink, LocalLink, type Link } from "./shared/link.ts";
 import { mkEvent, type AntexEvent } from "./shared/events.ts";
 import { localRoleInfo } from "./shared/netinfo.ts";
-import type { Policy } from "./shared/policy.ts";
+import { appOrigin, type Policy } from "./shared/policy.ts";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 const role = process.argv[2] ?? "all";
@@ -177,13 +179,40 @@ async function startEngine(link: Link, rt: EdgeRuntime): Promise<void> {
   await listen(eng.server, `${h}:${p}`, "engine");
 }
 
+let beforeExit = async (): Promise<void> => {};
 async function startEdges(link: Link, rt: EdgeRuntime, p: Policy): Promise<void> {
+  const streams: StreamEdge[] = [];
   for (const app of p.protected_apps) {
-    const edge = createEdge({ app, policy: rt.policy, secret: S.secret, engineUrl: env("ANTEX_ENGINE_URL", "http://127.0.0.1:8944")!, edgeToken: S.edgeToken, sink: (e) => link.send(e), classifier: rt.classifier, learner: rt.learner, trustForwardedFrom: (env("ANTEX_TRUST_XFF") ?? (loadSetupRecord(dataDir)?.trust_xff ?? []).join(",")).split(",").map((x) => x.trim()).filter(Boolean), xffOrder: (env("ANTEX_XFF_ORDER") ?? loadSetupRecord(dataDir)?.xff_order) === "rightmost" ? "rightmost" : "leftmost" });
+    if (appOrigin(app)?.kind !== "http") { streams.push(await startStream(link, rt, app)); continue; }
+    const edge = createEdge({ app, policy: rt.policy, secret: S.secret, engineUrl: env("ANTEX_ENGINE_URL", "http://127.0.0.1:8944")!, edgeToken: S.edgeToken, sink: (e) => link.send(e), classifier: rt.classifier, learner: rt.learner, trustForwardedFrom: trustedProxies(), xffOrder: (env("ANTEX_XFF_ORDER") ?? loadSetupRecord(dataDir)?.xff_order) === "rightmost" ? "rightmost" : "leftmost" });
     const edgeListen = env(`ANTEX_LISTEN_${app.name.toUpperCase()}`, app.listen)!;
     await listen(edge.server, edgeListen, `edge[${app.name}] -> ${app.real_origin}`);
     link.send(mkEvent("edge", { event: "listener_up", client: "control", kind: "edge", app: app.name, listen: edgeListen }));
   }
+  if (!streams.length) return;
+  await rt.addStreams(streams.map((s) => s.core));
+  beforeExit = async () => { rt.saveStreams(); await link.flush(); };
+  if (role === "all") for (const sig of ["SIGTERM", "SIGINT"] as const) process.prependOnceListener(sig, () => rt.saveStreams());
+}
+const trustedProxies = () => (env("ANTEX_TRUST_XFF") ?? (loadSetupRecord(dataDir)?.trust_xff ?? []).join(",")).split(",").map((x) => x.trim()).filter(Boolean);
+
+// SSH, RDP, mail and SIP (docs/PROTOCOL-FRONTING.md).
+async function startStream(link: Link, rt: EdgeRuntime, app: Policy["protected_apps"][number]): Promise<StreamEdge> {
+  const key = app.name.toUpperCase().replace(/[^A-Z0-9]/g, "_"), origin = appOrigin(app);
+  if (!origin) throw new Error(`${app.name}: real_origin ${app.real_origin} is not supported`);
+  const certFile = env(`ANTEX_TLS_CERT_${key}`), keyFile = env(`ANTEX_TLS_KEY_${key}`);
+  if (app.tls === "terminate" && !(certFile && keyFile)) throw new Error(`${app.name}: tls: terminate needs ANTEX_TLS_CERT_${key} and ANTEX_TLS_KEY_${key} (PEM paths)`);
+  const edge = createStreamEdge({ app, policy: rt.policy, classifier: rt.classifier, sink: (e) => link.send(e), secret: S.secret, edgeToken: S.edgeToken, engineUrl: env("ANTEX_ENGINE_URL", "http://127.0.0.1:8944")!, trustForwardedFrom: trustedProxies(), log, ...(app.tls === "terminate" ? { tls: { cert: readFileSync(certFile!), key: readFileSync(keyFile!) } } : {}) });
+  const at = env(`ANTEX_LISTEN_${key}`, env(`ANTEX_LISTEN_${app.name.toUpperCase()}`, app.listen))!;
+  await listen(edge.server, at, `edge[${app.name}] -> ${app.real_origin}`);
+  if (origin.kind === "sip") {
+    const relay = createSipRelay(edge.core, (m, port, client) => edge.shadow.sipAnswer(m, port, client)), [h, port] = hostPort(at);
+    await new Promise<void>((ok, no) => { relay.socket.once("error", (e: NodeJS.ErrnoException) => no(new Error(`edge[${app.name}] cannot listen on udp ${at}: ${e.code}`))); relay.socket.bind(port, h.replace(/^\[|\]$/g, ""), ok); });
+    log(`edge[${app.name}] listening on udp ${at}`);
+  }
+  if ((origin.service === "smtp" || origin.service === "imap") && !app.proxy_protocol) log(`WARNING: ${app.name}: the mail server sees the edge's address for every client, so its SPF, blocklist and relay rules (mynetworks) judge the edge. Set proxy_protocol here and on the server`);
+  link.send(mkEvent("edge", { event: "listener_up", client: "control", kind: "edge", app: app.name, listen: at }));
+  return edge;
 }
 
 function startDecoys(link: Link, rt: EdgeRuntime): DecoyFleet {
@@ -226,5 +255,5 @@ async function main(): Promise<void> {
 
 process.on("unhandledRejection", (e) => log(`unhandled rejection: ${(e as Error)?.stack ?? e}`));
 process.on("uncaughtException", (e) => { log(`fatal uncaught: ${e.stack}`); process.exit(1); }); // the container restart policy brings it back
-if (role !== "decoys" && role !== "all") { process.on("SIGINT", () => process.exit(0)); process.on("SIGTERM", () => process.exit(0)); }
+if (role !== "decoys" && role !== "all") for (const sig of ["SIGINT", "SIGTERM"]) process.on(sig, () => { setTimeout(() => process.exit(0), 2_000); void beforeExit().finally(() => process.exit(0)); });
 main().catch((e) => { log(`fatal: ${(e as Error).stack}`); process.exit(1); });

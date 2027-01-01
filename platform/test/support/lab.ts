@@ -13,7 +13,7 @@ import type { DecoyNode } from "../../src/shared/policy.ts";
 import { buildDecoy } from "../../src/decoys/services.ts";
 
 export const SECRET = "lab-secret-0123456789abcdef", TOKEN = "lab-edge-token-0123456789";
-export type Lab = { ports: Record<string, number>; events: Record<string, unknown>[]; states: Map<string, string>; honey: HoneyRegistry; close(): Promise<void> };
+export type Lab = { engineUrl: string; ports: Record<string, number>; events: Record<string, unknown>[]; states: Map<string, string>; honey: HoneyRegistry; close(): Promise<void> };
 
 export async function startLab(kinds: string[], o: { engage?: boolean } = {}): Promise<Lab> {
   const root = (p: string) => fileURLToPath(new URL(`../../../${p}`, import.meta.url));
@@ -50,7 +50,7 @@ export async function startLab(kinds: string[], o: { engage?: boolean } = {}): P
     ports[k] = (s.address() as { port: number }).port;
   }
   return {
-    ports, events, states, honey,
+    engineUrl: url, ports, events, states, honey,
     async close() { for (const s of servers) s.close(); (eng.server as HttpServer).closeAllConnections?.(); eng.server.close(); },
   };
 }

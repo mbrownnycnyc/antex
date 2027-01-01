@@ -12,7 +12,44 @@ export type ProtectedApp = {
   body_scan_exclude?: string[]; // path prefixes whose request bodies are never classified (chat, wikis, code)
   websockets?: boolean; // proxy WebSocket upgrades (default false: the upgrade header is dropped)
   fail_mode?: "open" | "safe"; // N2: open (default) keeps serving; safe marks edge-degraded a security event
+  // Stream apps (an origin that is not http): docs/PROTOCOL-FRONTING.md.
+  tls?: "passthrough" | "terminate"; // mail: the edge holds the certificate and can read STARTTLS / implicit TLS
+  origin_tls_insecure?: boolean; // terminate: accept any certificate from the origin
+  proxy_protocol?: "v1" | "v2"; // tell the origin the client's address
+  accept_proxy_protocol?: boolean; // a listed proxy in front of the edge does the same
+  normalize?: "enforce" | "observe"; // observe: report protocol deviations, change nothing
+  require_nla?: boolean; // rdp
+  max_connections?: number;
+  max_connections_per_client?: number;
+  idle_timeout_seconds?: number; // default: none (TCP keepalive finds dead peers)
+  auth_failures?: number; // failed logins in 10 minutes that make a client suspect (default 10)
+  baseline?: { min_days?: number; min_sessions?: number };
+  interrogate?: "full" | "off"; // may the edge ask the service itself (default full)? off: no simulator
+  calibration?: { cidrs: string[]; until: string }; // where the owner's own test attacker comes from, and until when
+  shadow_node?: string; // decoy node whose persona a diverted client meets
 };
+// The origin URL names the protocol. Mail has two services on several ports.
+export type AppProtocol = "http" | "ssh" | "rdp" | "smtp" | "submission" | "imap" | "sip";
+type OriginKind = { kind: AppProtocol; service: "http" | "ssh" | "rdp" | "smtp" | "imap" | "sip"; port: number; implicitTls: boolean };
+const ORIGINS: Record<string, OriginKind> = {
+  http: { kind: "http", service: "http", port: 80, implicitTls: false }, https: { kind: "http", service: "http", port: 443, implicitTls: true },
+  ssh: { kind: "ssh", service: "ssh", port: 22, implicitTls: false }, sftp: { kind: "ssh", service: "ssh", port: 22, implicitTls: false },
+  rdp: { kind: "rdp", service: "rdp", port: 3389, implicitTls: false },
+  smtp: { kind: "smtp", service: "smtp", port: 25, implicitTls: false },
+  submission: { kind: "submission", service: "smtp", port: 587, implicitTls: false }, submissions: { kind: "submission", service: "smtp", port: 465, implicitTls: true },
+  imap: { kind: "imap", service: "imap", port: 143, implicitTls: false }, imaps: { kind: "imap", service: "imap", port: 993, implicitTls: true },
+  sip: { kind: "sip", service: "sip", port: 5060, implicitTls: false },
+};
+// Nobody needs these from the internet: closing them is the fix, and a decoy is the use for the port.
+const NEVER = /^(telnet|ftp|ftps|smb|cifs|mqtt|mqtts|redis|rediss|postgres|postgresql|mysql|mariadb|mssql|sqlserver|mongodb|elasticsearch|memcached|ldap|vnc|docker|tcp|udp):/i;
+export function appOrigin(a: ProtectedApp): (OriginKind & { host: string }) | null {
+  const m = /^([a-z]+):\/\/(.*)$/i.exec(String(a.real_origin ?? "")), k = m && Object.hasOwn(ORIGINS, m[1].toLowerCase()) ? ORIGINS[m[1].toLowerCase()] : null;
+  if (!m || !k) return null;
+  try {
+    const u = new URL(`${k.kind === "http" ? m[1] : "stream"}://${m[2]}`);
+    return u.hostname ? { ...k, host: u.hostname.replace(/^\[|\]$/g, ""), port: u.port ? Number(u.port) : k.port } : null;
+  } catch { return null; }
+}
 export type DecoyListener = { kind: "ssh" | "redis" | "ftp" | "mcp"; listen: string; [k: string]: unknown };
 // Decoy fleet (STRAT-DECOY-FLEET). A node is a decoy host: same host (bound on the ANTEX host) or
 // adjacent (its own IP on a network the operator declared as owned). Each node has its own services,
@@ -207,6 +244,32 @@ export function ownedBy(host: string, owned: string[]): boolean {
   return owned.some((d) => h === d.toLowerCase() || h.endsWith("." + d.toLowerCase()));
 }
 
+// The decoy node that a stream app's diverted clients meet: a configured one, or one made for the app.
+export function appNode(p: Policy | null, a: ProtectedApp): DecoyNode {
+  const named = a.shadow_node ? p?.decoy_nodes.find((n) => n.id === a.shadow_node) : undefined;
+  return named ?? normaliseNode({ id: `${a.name.replace(/_/g, "-")}-shadow`.slice(0, 41), placement: "same_host", services: [], hostname: p?.engine.decoy_domains[0] ? `${a.name.replace(/_/g, "-")}.${p.engine.decoy_domains[0]}` : undefined });
+}
+
+function validateStream(p: Policy, a: ProtectedApp, e: string[]): void {
+  const at = `protected_apps.${a.name}`, o = appOrigin(a)!;
+  const u = new URL(a.real_origin.replace(/^[a-z]+/i, "stream"));
+  if (u.username || u.password || (u.pathname && u.pathname !== "/") || u.search) e.push(`${at}: real_origin of a ${o.kind} app is only scheme://host:port`);
+  const one = (k: keyof ProtectedApp, ok: readonly unknown[]) => { if (a[k] !== undefined && !ok.includes(a[k])) e.push(`${at}: ${k} must be ${ok.join("|")}`); };
+  const int = (k: keyof ProtectedApp, lo: number, hi: number) => { const v = a[k]; if (v !== undefined && !(Number.isInteger(v) && (v as number) >= lo && (v as number) <= hi)) e.push(`${at}: ${k} must be ${lo}..${hi}`); };
+  one("tls", ["passthrough", "terminate"]); one("proxy_protocol", ["v1", "v2"]); one("normalize", ["enforce", "observe"]); one("interrogate", ["full", "off"]);
+  for (const k of ["origin_tls_insecure", "accept_proxy_protocol", "require_nla"] as const) one(k, [true, false]);
+  int("max_connections", 1, 100_000); int("max_connections_per_client", 1, 100_000); int("idle_timeout_seconds", 30, 604_800); int("auth_failures", 3, 1_000);
+  if (a.baseline !== undefined && (typeof a.baseline !== "object" || !a.baseline || Object.entries(a.baseline).some(([k, v]) => !["min_days", "min_sessions"].includes(k) || typeof v !== "number" || !(v >= 0 && v <= 10_000)))) e.push(`${at}: baseline takes min_days and min_sessions (0..10000)`);
+  const cal = a.calibration;
+  if (cal !== undefined && (!cal || typeof cal !== "object" || !Array.isArray(cal.cidrs) || !cal.cidrs.length || cal.cidrs.some((c) => (parseCidr(String(c))?.bits ?? 0) < 24) || Number.isNaN(Date.parse(String(cal.until))))) e.push(`${at}: calibration takes cidrs (IPv4, /24 or narrower) and until (ISO time)`);
+  if (a.tls === "terminate" && o.service !== "smtp" && o.service !== "imap") e.push(`${at}: tls: terminate is for mail only; ${o.kind} authenticates the server's own key end to end`);
+  if (a.proxy_protocol && o.kind === "sip") e.push(`${at}: proxy_protocol is not available for sip`);
+  if (a.accept_proxy_protocol && o.kind === "sip") e.push(`${at}: accept_proxy_protocol is not available for sip`);
+  if (a.require_nla !== undefined && o.kind !== "rdp") e.push(`${at}: require_nla is for rdp only`);
+  if (a.shadow_node !== undefined && !p.decoy_nodes.some((n) => n.id === a.shadow_node)) e.push(`${at}: shadow_node ${a.shadow_node} is not a decoy node`);
+  for (const k of ["shadow_origin", "shadow_image", "websockets", "body_scan_exclude"] as const) if (a[k] !== undefined) e.push(`${at}: ${k} is for http apps only`);
+}
+
 const arr = <T>(v: unknown): T[] => (Array.isArray(v) ? (v as T[]) : []);
 const obj = (v: unknown): Record<string, unknown> => (v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : {});
 
@@ -276,6 +339,9 @@ export function validate(p: Policy): string[] {
   for (const a of p.protected_apps) {
     if (!a.name || !a.listen || !a.real_origin) e.push(`protected_apps: name, listen and real_origin are required (${a.name ?? "?"})`);
     try { new URL(a.real_origin); } catch { e.push(`protected_apps.${a.name}: real_origin is not a URL`); }
+    if (a.real_origin && NEVER.test(a.real_origin)) e.push(`protected_apps.${a.name}: ${a.real_origin.split(":")[0]} is not fronted. It has no reason to be reachable from outside: close it there and use the port for a decoy`);
+    else if (a.real_origin && !appOrigin(a)) e.push(`protected_apps.${a.name}: real_origin must be one of ${Object.keys(ORIGINS).join(", ")} with host and port`);
+    else if (a.real_origin && appOrigin(a)!.kind !== "http") validateStream(p, a, e);
     const t = a.origin_timeout_seconds;
     if (t !== undefined && (typeof t !== "number" || !(t >= 1 && t <= 3600))) e.push(`protected_apps.${a.name}: origin_timeout_seconds must be 1..3600`);
     if (a.websockets !== undefined && typeof a.websockets !== "boolean") e.push(`protected_apps.${a.name}: websockets must be true or false`);

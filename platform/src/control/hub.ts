@@ -64,6 +64,7 @@ export type SyncState = {
   epoch: string;
   paused_nodes: string[];
   collect?: { leadup: boolean; benign: boolean }; // what the edges should send besides events
+  stream?: Record<string, unknown>; // kept state of the stream apps, when asked for
   content?: SignedApproval[]; // two-person signatures of engine content (template, personas)
 };
 export type NodeStat = {
@@ -103,6 +104,10 @@ export class Hub {
   private replaying = false;
   // Lifetime MITRE Engage activity counts (heatmap); survives events.jsonl rotation.
   readonly engage: EngageStats;
+  // Baseline and service profile of each stream app (edge/stream), kept here because edges have no disk.
+  private stream: Record<string, unknown> = {};
+  private readonly streamPath: string;
+  private readonly calibration = new Map<string, { missing: string[]; next: string }>();
   private readonly statePath: string;
   private readonly eventsPath: string;
   // Policy archive: <data>/policies/<hash>.yaml (immutable, content-addressed) and approvals.jsonl
@@ -124,6 +129,8 @@ export class Hub {
     this.signer = new Signer(join(dataDir, "keys"));
     this.statePath = join(dataDir, "control-state.json");
     this.eventsPath = join(dataDir, "events.jsonl");
+    this.streamPath = join(dataDir, "stream-state.json");
+    try { const x = JSON.parse(readFileSync(this.streamPath, "utf8")); if (x && typeof x === "object" && !Array.isArray(x)) this.stream = x; } catch { /* none yet */ }
     this.engage = new EngageStats(join(dataDir, "engage-stats.json"));
     this.archiveDir = join(dataDir, "policies");
     this.learner = new Learner(this.signer.fingerprint, opts.now);
@@ -535,7 +542,7 @@ export class Hub {
     this.ingest([{ ...mkEvent("control", { event: "operator_reset", client, actor, from: p.state, detail: reason }), ts }]);
   }
 
-  sync(since: { promotions: number; honeytokens: number }): SyncState {
+  sync(since: { promotions: number; honeytokens: number; stream?: boolean }): SyncState {
     this.pruneHoneytokens();
     const d = this.drafts.find((x) => x.hash === this.active);
     const a = this.activeApproval();
@@ -552,6 +559,7 @@ export class Hub {
       paused_nodes: this.pausedNodes,
       collect: { leadup: !!this.gtfoHook, benign: this.benignSample && !!this.gtfoHook },
       content: this.candidates.filter((c) => c.signed && c.slot.startsWith("engine.")).map((c) => c.signed!),
+      ...(since.stream ? { stream: this.stream } : {}),
     };
   }
 
@@ -690,6 +698,14 @@ export class Hub {
       if (this.benignSample && entries.length) void this.gtfoHook?.sendBenign(entries);
       return true;
     }
+    if (e.event === "stream_state") {
+      const app = String(e.app ?? ""), text = JSON.stringify(e.state ?? null);
+      if (this.replaying || !/^[a-z0-9][a-z0-9_-]{0,63}$/i.test(app) || !e.state || typeof e.state !== "object" || text.length > 2_000_000) return true;
+      const known = new Set(this.policy()?.protected_apps.map((a) => a.name) ?? []);
+      this.stream = { ...Object.fromEntries(Object.entries(this.stream).filter(([k]) => known.has(k))), [app]: e.state };
+      try { writeFileSync(this.streamPath + ".tmp", JSON.stringify(this.stream), { mode: 0o600 }); renameSync(this.streamPath + ".tmp", this.streamPath); } catch { /* disk full: still served from memory */ }
+      return true;
+    }
     if (e.event === "engine_content") {
       const items = (Array.isArray(e.items) ? e.items as ContentItem[] : []).filter((i) => i && (i.slot === "engine.template" || i.slot === "engine.persona") && typeof i.id === "string" && i.content && typeof i.content === "object").slice(0, 200);
       if (canonical(items) !== canonical(this.engineContent)) { this.engineContent = items; this.save(); }
@@ -714,6 +730,7 @@ export class Hub {
     this.learner.observe(e);
     if (e.event === "listener_up") this.listeners.set(`${e.kind}@${e.listen}`, { kind: String(e.kind), listen: String(e.listen), up_at: e.ts, app: typeof e.app === "string" ? e.app : undefined, node: typeof e.node === "string" ? e.node : undefined });
     if (e.event === "role_info" && typeof e.role === "string" && typeof e.hostname === "string") this.roles.set(`${e.role}@${e.hostname}`, { role: e.role, hostname: e.hostname, container: e.container === true, interfaces: Array.isArray(e.interfaces) ? (e.interfaces as RoleInfo["interfaces"]) : [], advertise_host: typeof e.advertise_host === "string" ? e.advertise_host : null, port_map: (e.port_map ?? {}) as Record<string, number>, at: e.ts });
+    if (e.event === "app_calibration" && typeof e.app === "string") { if (e.ready === true) this.calibration.delete(e.app); else this.calibration.set(e.app, { missing: Array.isArray(e.missing) ? e.missing.map(String).slice(0, 10) : [], next: String(e.next_step ?? "") }); }
     if (e.event === "listener_down") this.listeners.delete(`${e.kind}@${e.listen}`);
     this.applyDecoy(e);
     for (const t of Array.isArray(e.tokens) ? (e.tokens as string[]) : []) {
@@ -817,6 +834,7 @@ export class Hub {
     for (const c of this.candidates) if (!c.signed) out.push({ severity: "info", title: "Variant candidate awaiting signature", body: `${c.id} (${c.slot}) proposed by ${c.proposed_by}` });
     for (const p of this.profiles.values()) if (p.state === "confirmed" && !this.responder.log.some((r) => r.client === p.id)) out.push({ severity: "critical", title: "Confirmed attacker without response", body: `${p.id} is confirmed; no respond hook is configured to revoke or block`, client: p.id });
     for (const r of this.responder.log) if (r.status === "failed" || r.status === "verify_failed") out.push({ severity: "critical", title: `Response ${r.status.replace("_", " ")}`, body: `${r.hook}/${r.action} for ${r.client}: ${r.detail}`, client: r.client });
+    for (const [app, c] of this.calibration) if (this.policy()?.protected_apps.some((a) => a.name === app)) out.push({ severity: "medium", title: `${app}: simulator not ready`, body: `Confirmed attackers are disconnected instead of deceived. Missing: ${c.missing.join("; ")}. ${c.next}` });
     if (this.events.some((e) => e.event === "xff_ambiguous")) out.push({ severity: "medium", title: "Clients can choose their own address", body: "X-Forwarded-For is read from the left. List every proxy in ANTEX_TRUST_XFF (addresses or CIDRs), then set ANTEX_XFF_ORDER=rightmost on the edge." });
     if (this.events.some((e) => e.event === "benign_false_positive")) out.push({ severity: "critical", title: "Benign false positive", body: "Deception reached a non-attacker. Ship blocker: release the client and fix the classifier." });
     return out.slice(0, 30);

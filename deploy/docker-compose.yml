@@ -50,7 +50,7 @@ services:
     # Control console is HTTPS by default (trusted from the shared volume); the engine stays plain HTTP.
     environment: { <<: *commonenv, ANTEX_CONTROL_URL: "https://control:8950", ANTEX_ENGINE_URL: "http://engine:8944", NODE_EXTRA_CA_CERTS: "/data/tls/console.crt" }
     volumes: ["antex-data:/data:ro"]
-    ports: ["8088:8080"]                    # wizard edge listen address: 0.0.0.0:8080; put TLS in front
+    ports: ["8088:8080"]                    # wizard edge listen address: 0.0.0.0:8080; put TLS in front. SSH, RDP, mail, SIP: add their ports here (SIP needs "5060:5060/udp" too)
     depends_on: { control: { condition: service_healthy } }
     healthcheck: { test: ["CMD", "node", "platform/src/healthcheck.ts", "alive"], interval: 30s, timeout: 6s, retries: 3, start_period: 60s }
 

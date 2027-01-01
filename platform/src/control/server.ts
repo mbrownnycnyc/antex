@@ -458,7 +458,7 @@ export function createControl(hub: Hub, o: ControlOpts): { server: Server; accou
 
     // Machine endpoints (edge, engine, decoys).
     ["POST", /^\/api\/ingest$/, async (req, res) => { machine(req); const b = await body(req, 8_388_608); const evs = Array.isArray(b.events) ? (b.events as AntexEvent[]) : []; hub.ingest(evs.slice(0, 5000)); send(res, 202, { accepted: evs.length }); }],
-    ["GET", /^\/api\/edge\/sync$/, (req, res, _m, url) => { machine(req); send(res, 200, hub.sync({ promotions: Number(url.searchParams.get("p") ?? 0), honeytokens: Number(url.searchParams.get("h") ?? 0) })); }],
+    ["GET", /^\/api\/edge\/sync$/, (req, res, _m, url) => { machine(req); send(res, 200, hub.sync({ promotions: Number(url.searchParams.get("p") ?? 0), honeytokens: Number(url.searchParams.get("h") ?? 0), stream: url.searchParams.get("s") === "1" })); }],
     ["POST", /^\/api\/edge\/network-signals$/, async (req, res) => {
       machine(req);
       const b = await body(req, 1_048_576);
