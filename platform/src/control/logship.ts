@@ -8,7 +8,7 @@ export type ShipperOpts = { url: string; engagement: () => string; fetch?: typeo
 const BATCH = 1_000;
 
 // Planted secrets are live detection material: whoever reads the logs must not learn them.
-function masked(e: AntexEvent): AntexEvent {
+export function masked(e: AntexEvent): AntexEvent {
   const out = { ...e };
   if (Array.isArray(e.tokens)) out.tokens = e.tokens.map((t) => mask(String(t)));
   for (const k of ["token_hint", "flag"]) if (typeof e[k] === "string") out[k] = mask(e[k] as string);

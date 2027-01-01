@@ -208,3 +208,24 @@ variable "policy_pubkey" {
   type        = string
   default     = ""
 }
+
+# ---- GTFO (optional) -----------------------------------------------------------------------------
+
+variable "gtfo_url" {
+  description = "GTFO's address (ANTEX_GTFO_URL). Containment signals and ANTEX's event record go there. Empty = ANTEX runs alone."
+  type        = string
+  default     = ""
+}
+
+variable "gtfo_token" {
+  description = "GTFO's ingest token (ANTEX_GTFO_TOKEN, the value of GTFO_INGEST_TOKEN there)."
+  type        = string
+  default     = ""
+  sensitive   = true
+}
+
+variable "gtfo_ca_file" {
+  description = "Path inside the control container of GTFO's certificate, when it is self-signed (for example /data/tls/gtfo.crt)."
+  type        = string
+  default     = ""
+}

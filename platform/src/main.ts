@@ -31,6 +31,7 @@ import { AddressManager } from "./decoys/addresses.ts";
 import { llmFromEnv } from "../../engine/src/llm.ts";
 import { createOrigin } from "./demo/origin.ts";
 import { contentItems } from "./shared/content.ts";
+import { GtfoShipper } from "./control/gtfoship.ts";
 import { LogShipper } from "./control/logship.ts";
 import { HttpLink, LocalLink, type Link } from "./shared/link.ts";
 import { mkEvent, type AntexEvent } from "./shared/events.ts";
@@ -86,6 +87,7 @@ async function startControl(): Promise<Hub> {
   if (gtfoUrl && gtfoToken) {
     hub.gtfoHook = new GtfoHook({ url: gtfoUrl, token: gtfoToken }, hub.leadup, fetch, log);
     log(`GTFO hook: ${gtfoUrl}`);
+    if (env("ANTEX_GTFO_TELEMETRY", "1") !== "0") new GtfoShipper({ url: gtfoUrl, token: gtfoToken, eventsPath: join(dataDir, "events.jsonl"), log }).start();
   }
   const lokiUrl = env("ANTEX_LOKI_URL");
   if (lokiUrl) { hub.shipper = new LogShipper({ url: lokiUrl, engagement: () => hub.policy()?.engagement ?? "none", log }); log(`log shipping: ${lokiUrl}`); }

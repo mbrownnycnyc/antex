@@ -46,6 +46,8 @@ edge/engine/decoys --events--> control (ingest) --sync every 2 s--> edges: signe
 | `ANTEX_XFF_ORDER` | edge | `rightmost`: walk `x-forwarded-for` from the right, skip trusted proxies, take the first other address. `leftmost` (default without a wizard record, the behaviour of older versions): take the first entry, which a client can forge when a proxy appends to the header. New installs get `rightmost` from the wizard. List every proxy in `ANTEX_TRUST_XFF` before switching: an unlisted one becomes the client for everybody behind it. Event `xff_ambiguous` says that the two differ here |
 | `ANTEX_CONTROL_URL` over `https` | edge/engine/decoys | for a private or self-signed console certificate set `NODE_EXTRA_CA_CERTS=<pem>`; the certificate needs the URL's host or IP as a SAN |
 | `ANTEX_LOKI_URL` | control | optional: push every event to this Loki (`/loki/api/v1/push`, ECS JSON lines, labels `service="antex"`, `engagement`, `component`, `antex_state`). Planted secrets are masked. Up to 20000 lines wait during an outage; `events.jsonl` stays the record. No authentication: use a private network |
+| `ANTEX_GTFO_URL`, `ANTEX_GTFO_TOKEN` | control | GTFO's address and its ingest token (default: ANTEX's own ingest token). Turns on containment signals, lead-up and the event record. For a self-signed GTFO certificate set `NODE_EXTRA_CA_CERTS` |
+| `ANTEX_GTFO_TELEMETRY` | control | `0` keeps the event record here and sends only signals and lead-up. Default on with `ANTEX_GTFO_URL` |
 | `ANTEX_BENIGN_SAMPLE` | control | `1` (with `ANTEX_GTFO_URL`): edges also sample requests of `normal` clients for GTFO's false-positive replay, which needs 100 of them before any profile can pass. Same sanitized fields as the lead-up, without the client address; one per fingerprint (header names, user agent, JA3/JA4) and hour, at most 3000 a day per edge, held 10 minutes and dropped if the client was promoted meanwhile. A patient attacker who stays `normal` can enter this set, which makes GTFO refuse a rule, never add one |
 | `ANTEX_REQUIRE_SIGNED_CONTENT` | engine | `1`: the engine serves only a template and personas with a two-person signature (Learn > Engine content) and does not start listening until the template and one persona are signed. The `signed` flag in `engine.json` then counts for nothing. Default: the console shows the status, nothing is enforced |
 | `ANTEX_BOOTSTRAP_USERS` | control | `name:role:password,...` (skips the wizard) |
@@ -140,6 +142,14 @@ them over when it is promoted, also when the promotion came from a decoy or anot
 time, method, path, query and header names, user agent, TLS fingerprints, status, size. Path segments
 and query keys of 32 or more token characters become `{token}`. The control plane relays this to GTFO and
 does not store it.
+
+Signals that fail are repeated every 15 seconds for at most 10 minutes, and dropped when an operator resets or allowlists the
+client: a late signal must not fence somebody who was cleared.
+
+**Event record (GTFO SPEC 3.4).** The control plane also sends every line of `events.jsonl` to GTFO, which keeps it in its log store for
+detection rules. The log is the cache: the read position is in `events.jsonl.gtfo`, so an outage or a restart loses nothing until the log has
+rotated twice, and then the gap is reported. Planted secrets are masked and token-like path segments become `{token}`. Requests of `normal`
+clients are not in the record. Use `ANTEX_LOKI_URL` only without GTFO; with both, each event is stored twice.
 
 ## Decoy protocols (`src/decoys/deep.ts`, `src/decoys/sshd.ts`)
 

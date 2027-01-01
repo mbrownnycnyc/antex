@@ -39,6 +39,8 @@ locals {
     ANTEX_BOOTSTRAP_USERS = var.bootstrap_users
     } : {}, var.policy_pubkey != "" ? {
     ANTEX_POLICY_PUBKEY = var.policy_pubkey
+    } : {}, var.gtfo_url != "" ? {
+    ANTEX_GTFO_TOKEN = var.gtfo_token
   } : {})
 
   # Fields shared by every role (merged into each service below).
@@ -76,6 +78,10 @@ locals {
     ANTEX_TLS_KEY  = var.tls_key_file
     } : {}, var.advertise_host != "" ? {
     ANTEX_PORT_MAP = "8950:${var.console_port}"
+    } : {}, var.gtfo_url != "" ? {
+    ANTEX_GTFO_URL = var.gtfo_url
+    } : {}, var.gtfo_ca_file != "" ? {
+    NODE_EXTRA_CA_CERTS = var.gtfo_ca_file
   } : {})
 
   engine_env = merge(local.base_env, local.ca_env, {
