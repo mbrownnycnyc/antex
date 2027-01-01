@@ -3,10 +3,10 @@
 // with its minimal observe-mode reply. `banner` is asked before any client exists, so it is sent as suspect.
 import type { DecoyNode } from "../shared/policy.ts";
 
-export type NodeSpec = Pick<DecoyNode, "id" | "hostname" | "persona" | "mutation" | "llm">;
+export type NodeSpec = Pick<DecoyNode, "id" | "hostname" | "persona" | "mutation" | "llm"> & Partial<Pick<DecoyNode, "ip" | "services">> & { host_keys?: string[] };
 export type EngineCall = <T = Record<string, unknown>>(op: string, client: string, body?: Record<string, unknown>) => Promise<T | null>;
 
-export const nodeSpec = (n: DecoyNode): NodeSpec => ({ id: n.id, hostname: n.hostname, persona: n.persona, mutation: n.mutation, llm: n.llm });
+export const nodeSpec = (n: DecoyNode): NodeSpec => ({ id: n.id, hostname: n.hostname, persona: n.persona, mutation: n.mutation, llm: n.llm, ip: n.ip, services: n.services?.map((s) => ({ kind: s.kind, port: s.port })) });
 
 export function engineClient(o: { url: string; token: string; node: () => NodeSpec; stateOf: (client: string) => string; timeoutMs?: number }): EngineCall {
   return async <T>(op: string, client: string, body: Record<string, unknown> = {}): Promise<T | null> => {

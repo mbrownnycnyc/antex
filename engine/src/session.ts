@@ -6,26 +6,33 @@
 // attacker shows what it is after (motive). Credentials in generated text become honeytokens.
 import { BoundedMap, capFrom } from "./bounded.ts";
 const SESSION_CAP = capFrom(process.env.ANTEX_MAX_SESSIONS, 20_000); // per-session maps, bounded (bounded.ts)
-import { runSql, type Dialect, type SqlResult } from "./sqlworld.ts";
+import { defaults, redis, type Conn, type KvReply } from "./redisworld.ts";
+export type { KvReply } from "./redisworld.ts";
+import { runSql, sqlVersions, type Dialect, type SqlResult } from "./sqlworld.ts";
 import { createHash } from "node:crypto";
+import { gzipSync } from "node:zlib";
 import { emulate, type EmuDeps, type EmuResult, type LlmClient } from "./emulator.ts";
 import { LlmGate } from "./gate.ts";
 import { honeytoken, type HoneyKind } from "./honeytoken.ts";
 import { rngFor } from "./rng.ts";
 import type { Hydrator } from "./hydrate.ts";
 import type { Identity } from "./latency.ts";
-import { inferMotive, type Motive, type Mutator, type Persona } from "./mutation.ts";
+import { dump, inferMotive, type Motive, type Mutator, type Persona } from "./mutation.ts";
 import type { PivotDetector } from "./pivot.ts";
 import type { ProposedFact, StateStore } from "./state.ts";
 import type { Template } from "./schema.ts";
 import { Activity, refreshWorld, type Mail } from "./activity.ts";
 import { auditExec, auditFile } from "./audit.ts";
 import type { Person } from "./people.ts";
-import { isFilter, runLocal, splitPipeline, takeRedirect, worldOf, type World } from "./shellcmds.ts";
+import { runLate, runLocal } from "./shellcmds.ts";
+import { runLine, splitCommandList, unfinished } from "./shellline.ts";
+import { account, commandsOf, osOf, type Os } from "./host.ts";
+import { worldOf, type Service, type World, type WorldOpts } from "./world.ts";
 import type { HandOff, Sandbox } from "./sandbox.ts";
 
 export type NodeLlm = { enabled: boolean; max_calls_per_attacker_hour: number; tokens_per_hour: number; usd_per_day: number; usd_per_1k_tokens: number };
-export type NodeSpec = { id: string; hostname?: string; persona?: string; mutation: "fixed" | "dynamic"; llm: NodeLlm };
+export type NodeSpec = { id: string; hostname?: string; persona?: string; mutation: "fixed" | "dynamic"; llm: NodeLlm; ip?: string; services?: Service[]; host_keys?: string[] };
+export type ShellQuery = { cmd: string; user?: string; cwd?: string; session?: string; tty?: boolean; login?: { ip: string; port: number; at: number }; container?: string };
 export type SessionCtx = { client: string; state: string; fp: string };
 export type SessionEvent = { event: string; client: string; fp: string; state: string; path: string; [k: string]: unknown };
 export type SessionDeps = {
@@ -46,12 +53,10 @@ export type SessionDeps = {
   sandbox?: Sandbox;
   mails?: (sid: string) => Mail[];
 };
-export type KvReply = { type: "status" | "bulk" | "nil" | "int" | "array" | "error"; value?: string | number | (string | null)[]; exploit?: string };
-export type FsEntry = { name: string; type: "file" | "dir"; size: number };
+export type FsEntry = { name: string; type: "file" | "dir"; size: number; mode: number; owner: string; group: string; uid: number; gid: number; mtime: number };
 
 const USER_RE = /^[a-z_][a-z0-9_-]{0,31}$/;
 const HOUR = 3_600_000;
-const EXPLOIT = new Set(["SLAVEOF", "REPLICAOF", "MODULE", "EVAL", "EVALSHA", "FUNCTION", "SCRIPT", "DEBUG", "MIGRATE"]);
 
 export function normPath(path: string, cwd = "/"): string {
   const raw = path.startsWith("/") ? path : `${cwd.replace(/\/$/, "")}/${path}`;
@@ -69,25 +74,8 @@ export function globToRegex(glob: string): RegExp {
   return new RegExp(`^${esc}$`);
 }
 
-// Top-level command list split (quotes respected): [{cmd, next}] where next is the operator after it.
-export function splitCommandList(line: string): { cmd: string; next: string }[] {
-  const out: { cmd: string; next: string }[] = [];
-  let cur = "", quote = "";
-  for (let i = 0; i < line.length; i++) {
-    const ch = line[i];
-    if (quote) { cur += ch; if (ch === quote) quote = ""; continue; }
-    if (ch === "'" || ch === '"') { quote = ch; cur += ch; continue; }
-    const two = line.slice(i, i + 2);
-    if (two === "&&" || two === "||" || ch === ";") {
-      if (cur.trim()) out.push({ cmd: cur.trim(), next: ch === ";" ? ";" : two });
-      cur = ""; if (ch !== ";") i++;
-      continue;
-    }
-    cur += ch;
-  }
-  if (cur.trim()) out.push({ cmd: cur.trim(), next: ";" });
-  return out;
-}
+export { splitCommandList };
+
 export class SessionEngine {
   private d: SessionDeps;
   private gates = new Map<string, { gate: LlmGate; sig: string }>();
@@ -140,9 +128,11 @@ export class SessionEngine {
     return `${role}-${String(n).padStart(2, "0")}.int.${this.dom()}`;
   }
 
+  // A node is one machine: its persona never depends on what a client asked first, or the SSH banner (sent
+  // before any client exists) would name another system than the shell behind it.
   private persona(node: NodeSpec, sid: string, probes: string[]): Persona {
-    if (node.persona && !this.d.state.get(sid, "persona", "active")) {
-      const p = this.d.personas.find((x) => x.id === node.persona && x.signed);
+    if (!this.d.state.get(sid, "persona", "active")) {
+      const p = this.d.personas.find((x) => x.id === node.persona && x.signed) ?? this.d.personas.find((x) => x.signed);
       if (p) {
         this.d.state.lock(sid, { kind: "persona", key: "active", value: { id: p.id } });
         this.d.state.lock(sid, { kind: "banner", key: "http", value: p.httpServer });
@@ -152,10 +142,12 @@ export class SessionEngine {
     return this.d.mutator.personaFor(sid, probes);
   }
 
+  private os(persona: Persona): Os { return osOf(persona.sshBanner, this.d.base.kernel); }
+
   who(node: NodeSpec, persona: Persona, user?: string, cwd?: string): Identity {
     const u = user && USER_RE.test(user) ? user : "svc_ops";
-    const home = u === "root" ? "/root" : `/home/${u}`;
-    return { user: u, uid: u === "root" ? 0 : 1001, host: this.hostFor(node, persona), kernel: this.d.base.kernel, cwd: cwd && cwd.startsWith("/") ? normPath(cwd) : home };
+    const acc = account(u, this.d.cast), home = acc.home;
+    return { user: u, uid: acc.uid, host: this.hostFor(node, persona), kernel: this.os(persona).kernel, cwd: cwd && cwd.startsWith("/") ? normPath(cwd) : home };
   }
 
   private ev(node: NodeSpec, ctx: SessionCtx, proto: string, event: string, extra: Record<string, unknown> = {}): void {
@@ -168,21 +160,23 @@ export class SessionEngine {
   private ensure(node: NodeSpec, ctx: SessionCtx, who: Identity, probes: string[]): { sid: string; persona: Persona } {
     const sid = this.sid(node, ctx.client);
     const persona = this.persona(node, sid, probes);
-    this.d.state.lock(sid, { kind: "dir", key: who.cwd === "/root" ? "/root" : `/home/${who.user}`, value: {} });
+    this.d.state.lock(sid, { kind: "dir", key: account(who.user, this.d.cast).home, value: {} });
     for (const key of ["/tmp", "/var/tmp", "/dev/shm"]) this.d.state.lock(sid, { kind: "dir", key, value: {} }); // where intruders write first
     this.refresh(sid, who);
     if (this.d.state.get(sid, "kv", "jobs:last_run")) return { sid, persona };
     this.d.mutator.seedWorld(sid, who, persona);
     const db = this.token(sid, "db_url"), aws = this.token(sid, "aws_key"), jwt = this.token(sid, "jwt_secret"), api = this.token(sid, "api_key");
     const day = new Date(this.now() - 2 * 86_400_000).toISOString().slice(0, 10);
-    const files: [string, string][] = [
+    const at = this.now() - 2 * 86_400_000, sql = dump(db, aws, this.d.secret + sid, this.dom(), at), gz = gzipSync(sql);
+    const files: [string, string | Buffer][] = [
       ["/srv/ftp/README.txt", `Nightly exports for ${persona.title}. Contact ops@${this.dom()}.\n`],
-      [`/srv/ftp/backups/db-backup-${day}.sql`, `-- PostgreSQL database dump\n-- source: ${db}\n-- offload key: ${aws}\nCREATE TABLE users (id serial primary key, email text, role text);\n`],
-      [`/var/backups/db/${day}/MANIFEST`, `db.sql.gz 412M sha256 ${createHash("sha256").update(sid + day).digest("hex")}\n`],
-      ["/opt/runbooks/restore.md", `# Restore the ledger database\n\n1. Stop the writers.\n2. Connect with \`${db}\`.\n3. Run \`pg_restore -d ledger /var/backups/db/${day}/db.sql.gz\`.\n`],
+      [`/srv/ftp/backups/db-backup-${day}.sql`, `-- source: ${db}\n-- offload key: ${aws}\n${sql}`],
+      [`/var/backups/db/${day}/db.sql.gz`, gz],
+      [`/var/backups/db/${day}/MANIFEST`, `db.sql.gz ${gz.length} sha256 ${createHash("sha256").update(gz).digest("hex")}\n`],
+      ["/opt/runbooks/restore.md", `# Restore the ledger database\n\n1. Stop the writers.\n2. Connect with \`${db}\`.\n3. Run \`zcat /var/backups/db/${day}/db.sql.gz | psql ledger\`.\n`],
       ["/opt/runbooks/rotate-keys.md", `# Rotate the backup offload key\n\nCurrent key id: ${aws.slice(0, 20)}\nAsk #ops before rotating; the export job reads it from Redis (backup:s3:access_key).\n`],
     ];
-    for (const [path, content] of files) this.d.state.lock(sid, { kind: "file", key: path, value: { content } });
+    for (const [path, content] of files) this.d.state.lock(sid, { kind: "file", key: path, value: typeof content === "string" ? { content } : { b64: content.toString("base64") } });
     const kv: [string, string][] = [["config:database_url", db], ["backup:s3:access_key", aws], ["session:secret", jwt], ["integrations:api_key", api], ["jobs:last_run", `${day}T02:14:09Z`]];
     for (const [k, v] of kv) this.d.state.lock(sid, { kind: "kv", key: k, value: v });
     this.ev(node, ctx, "seed", "honeytoken_issued", { lure: `decoy:${node.id}`, tokens: [db, aws, jwt, api] });
@@ -201,14 +195,16 @@ export class SessionEngine {
     });
   }
 
-  private world(sid: string, who: Identity): World { return worldOf(this.d.state, sid, who, this.d.secret, this.now()); }
+  private world(node: NodeSpec, sid: string, who: Identity, persona: Persona, o: WorldOpts = {}): World {
+    return worldOf(this.d.state, sid, who, this.d.secret, this.now(), { os: this.os(persona), cast: this.d.cast, domain: this.dom(), prefix: this.d.template.decoyIpPrefix, ip: node.ip, services: node.services, hostKeys: node.host_keys, ...o });
+  }
 
-  private deps(node: NodeSpec, sid: string, who: Identity, persona: Persona, extra: Partial<EmuDeps> = {}): EmuDeps {
+  private deps(node: NodeSpec, sid: string, who: Identity, persona: Persona, extra: Partial<EmuDeps> = {}, w: () => World = () => this.world(node, sid, who, persona)): EmuDeps {
     return {
       llm: node.llm.enabled ? this.d.llmFor(node.id) : undefined,
       state: this.d.state, gate: this.gateFor(node), pivots: this.d.pivots, secret: this.d.secret,
       domains: this.d.template.domains, decoyIpPrefix: this.d.template.decoyIpPrefix, who, persona: persona.title,
-      local: (cmd) => runLocal(cmd, this.world(sid, who)), maxTokens: this.d.maxTokens, allowMedium: node.mutation === "dynamic", transformFacts: this.tokenize(sid), ...extra,
+      local: (cmd) => runLocal(cmd, w()), late: (cmd) => runLate(cmd, w()), maxTokens: this.d.maxTokens, allowMedium: node.mutation === "dynamic", transformFacts: this.tokenize(sid), ...extra,
     };
   }
 
@@ -231,7 +227,7 @@ export class SessionEngine {
     this.remember(sid, evidence);
     const motive = this.d.mutator.observe(sid, evidence);
     if (motive !== "generic") {
-      const p = this.d.mutator.plant(sid, motive, who);
+      const p = this.d.mutator.plant(sid, motive, who, this.now());
       if (p.paths.length) this.ev(node, ctx, "world", "honeytoken_issued", { motive, files: p.paths, tokens: p.tokens });
     }
     const current = inferMotive([evidence]);
@@ -256,125 +252,137 @@ export class SessionEngine {
 
   // ---------------- operations ----------------
 
-  banner(node: NodeSpec, ctx: SessionCtx): { ssh: string; ftp: string; redis_version: string; http_server: string; hostname: string; title: string } {
+  // The facts of the machine that every service on it states for itself (versions, kernel, memory, boot).
+  banner(node: NodeSpec, ctx: SessionCtx) {
     const sid = this.sid(node, ctx.client);
     const persona = this.persona(node, sid, []);
     const who = this.who(node, persona);
     const rv = ["6.2.14", "7.0.15", "7.2.4"][parseInt(createHash("sha256").update(node.id).digest("hex").slice(0, 2), 16) % 3];
-    return { ssh: persona.sshBanner, ftp: "220 (vsFTPd 3.0.3)", redis_version: rv, http_server: persona.httpServer, hostname: who.host, title: persona.title };
+    return { ssh: persona.sshBanner, ftp: "220 (vsFTPd 3.0.3)", redis_version: rv, http_server: persona.httpServer, hostname: who.host, title: persona.title, ...this.facts(node, sid, who, persona) };
   }
 
-  async shell(node: NodeSpec, ctx: SessionCtx, q: { cmd: string; user?: string; cwd?: string }): Promise<{ stdout: string; stderr: string; exit_code: number; cwd: string; hostname: string }> {
-    const sid0 = this.sid(node, ctx.client);
-    const persona0 = this.persona(node, sid0, [q.cmd]);
+  private facts(node: NodeSpec, sid: string, who: Identity, persona: Persona) {
+    const w = this.world(node, sid, who, persona), now = this.now(), v = sqlVersions(w.os), load = (w.read("/proc/loadavg") ?? "0.08 0.03 0.01").split(" ").slice(0, 3).map(Number), m = w.machine.mem(now);
+    return { os: w.os.pretty, os_id: w.os.id, os_version: w.os.version, codename: w.os.codename, kernel: w.os.kernel, build: w.os.build, ip: w.net.ip, mac: w.net.mac, cpus: w.machine.cpus, mem_kb: m.total, mem_available_kb: m.available, boot: w.machine.boot(now), now, load, postgres_version: v.pg, mysql_version: v.mysql };
+  }
+
+  // Variables and history of one terminal (`session`); a single exec starts empty, as on a real host.
+  private terminals = new BoundedMap<string, { vars: Record<string, string>; history: string[] }>(SESSION_CAP);
+
+  async shell(node: NodeSpec, ctx: SessionCtx, q: ShellQuery): Promise<{ stdout: string; stderr: string; exit_code: number; cwd: string; hostname: string; more?: boolean }> {
+    // A terminal line that ends inside a quote or a loop: bash asks for the rest ("> ").
+    if (q.tty && q.cmd.length < 60_000 && unfinished(q.cmd)) return { stdout: "", stderr: "", exit_code: 0, cwd: q.cwd ?? "/", hostname: "", more: true };
+    const cmd = q.cmd.slice(0, 60_000), sid0 = this.sid(node, ctx.client), persona0 = this.persona(node, sid0, [cmd]);
     const who = this.who(node, persona0, q.user, q.cwd);
-    const { sid, persona } = this.ensure(node, ctx, who, [q.cmd]);
-    const cmd = q.cmd.slice(0, 2_000);
-    // Command lists (a; b, a && b, a || b) run part by part, like bash, carrying the working directory.
-    const parts = splitCommandList(cmd);
-    if (parts.length > 1) {
-      let out = "", err = "", code = 0, cwd = who.cwd, host = who.host;
-      for (const [i, p] of parts.entries()) {
-        const op = i === 0 ? ";" : parts[i - 1].next;
-        if ((op === "&&" && code !== 0) || (op === "||" && code === 0)) continue;
-        const r = await this.shell(node, ctx, { cmd: p.cmd, user: q.user, cwd });
-        out += r.stdout; err += r.stderr; code = r.exit_code; cwd = r.cwd; host = r.hostname;
-      }
-      return { stdout: out, stderr: err, exit_code: code, cwd, hostname: host };
-    }
-    // Pipes and redirection: the first command runs as usual, the rest filter its text (shellcmds.ts).
-    const stages = splitPipeline(cmd), redir = takeRedirect(stages.at(-1) ?? "");
-    if ((stages.length > 1 && stages.slice(1, -1).concat(redir.cmd).every(isFilter)) || (redir.cmd !== stages.at(-1) && redir.cmd)) {
-      stages[stages.length - 1] = redir.cmd;
-      let r = await this.shell(node, ctx, { cmd: stages[0], user: q.user, cwd: q.cwd });
-      for (const [i, s] of stages.entries()) {
-        if (i === 0) continue;
-        const e = takeRedirect(s), f = runLocal(e.cmd, this.world(sid, who), r.stdout);
-        this.ev(node, ctx, "shell", "system_audit", { ...auditExec(s, who, f?.exit_code ?? 0) });
-        if (f) r = { ...r, stdout: f.stdout, stderr: r.stderr + (e.dropErr ? "" : f.stderr), exit_code: f.exit_code };
-      }
-      if (redir.mergeErr) r = { ...r, stdout: r.stdout + r.stderr, stderr: "" };
-      if (redir.dropErr) r = { ...r, stderr: "" };
-      if (redir.file) {
-        const file = normPath(redir.file.replace(/^~(?=\/)/, who.user === "root" ? "/root" : `/home/${who.user}`), who.cwd);
-        if (file !== "/dev/null") {
-          const dir = file.slice(0, file.lastIndexOf("/")) || "/";
-          if (dir !== "/" && !this.d.state.get(sid, "dir", dir)) return { ...r, stdout: "", stderr: `bash: ${redir.file}: No such file or directory\n`, exit_code: 1 };
-          const old = redir.append ? this.world(sid, who).read(file) ?? "" : "";
-          if (!(await this.fsWrite(node, ctx, { path: file, content: old + r.stdout, user: q.user })).ok) return { ...r, stdout: "", stderr: `bash: ${redir.file}: Permission denied\n`, exit_code: 1 };
-        }
-        r = { ...r, stdout: "" };
-      }
-      return r;
-    }
-    const cd = /^\s*cd(?:\s+(\S+))?\s*$/.exec(cmd);
-    if (cd) {
-      const target = !cd[1] || cd[1] === "~" ? (who.user === "root" ? "/root" : `/home/${who.user}`) : normPath(cd[1].replace(/^~(?=\/)/, who.user === "root" ? "/root" : `/home/${who.user}`), who.cwd);
-      this.ev(node, ctx, "shell", "shell", { command: cmd.slice(0, 200), source: "state", exit_code: 0 });
-      if (this.world(sid, who).isDir(target)) return { stdout: "", stderr: "", exit_code: 0, cwd: target, hostname: who.host };
-      return { stdout: "", stderr: `bash: cd: ${cd[1]}: No such file or directory\n`, exit_code: 1, cwd: who.cwd, hostname: who.host };
-    }
-    await this.observe(node, ctx, sid, who, persona, cmd);
-    const t0 = this.now();
-    const r = await emulate(this.deps(node, sid, who, persona), sid, cmd, ctx.state);
-    await this.d.sleep(Math.max(0, r.delayMs - (this.now() - t0)));
-    this.after(node, ctx, "shell", r, cmd);
-    this.ev(node, ctx, "shell", "shell", { command: cmd.slice(0, 200), source: r.source, route: r.route.reason, exit_code: r.out.exit_code });
-    this.ev(node, ctx, "shell", "system_audit", { ...auditExec(cmd, who, r.out.exit_code) });
-    return { stdout: r.out.stdout, stderr: r.out.stderr, exit_code: r.out.exit_code, cwd: who.cwd, hostname: who.host };
+    const { sid, persona } = this.ensure(node, ctx, who, [cmd]);
+    const key = q.session ? `${sid}|${who.user}|${String(q.session).slice(0, 64)}` : "";
+    const term = (key ? this.terminals.get(key) : undefined) ?? { vars: {}, history: [] };
+    if (key) this.terminals.set(key, term);
+    if (q.tty && cmd.trim() && term.history.length < 500) term.history.push(cmd.trim());
+    const at = (cwd: string): Identity => ({ ...who, cwd });
+    const world = (cwd: string, tty: boolean, vars: Record<string, string>): World => {
+      const o: WorldOpts = { vars, tty, pty: q.tty === true, login: q.login, container: q.container, history: [] };
+      const w = this.world(node, sid, at(cwd), persona, o);
+      return { ...w, history: [...(w.read(`${account(who.user, this.d.cast).home}/.bash_history`) ?? "").split("\n").filter(Boolean), ...term.history] };
+    };
+    const r = await runLine(cmd, {
+      vars: term.vars, world, sleep: this.d.sleep,
+      piped: (s, code) => this.ev(node, ctx, "shell", "system_audit", { ...auditExec(s, who, code) }),
+      run: async (one, cwd, tty, vars) => {
+        const me = at(cwd);
+        await this.observe(node, ctx, sid, me, persona, one);
+        const t0 = this.now();
+        const e = await emulate(this.deps(node, sid, me, persona, {}, () => world(cwd, tty, vars)), sid, one, ctx.state);
+        await this.d.sleep(Math.max(0, e.delayMs - (this.now() - t0)));
+        this.after(node, ctx, "shell", e, one);
+        this.ev(node, ctx, "shell", "shell", { command: one.slice(0, 200), source: e.source, route: e.route.reason, exit_code: e.out.exit_code });
+        this.ev(node, ctx, "shell", "system_audit", { ...auditExec(one, me, e.out.exit_code) });
+        return { stdout: e.out.stdout, stderr: e.out.stderr, exit_code: e.out.exit_code };
+      },
+    }, who.cwd, q.tty === true);
+    // An interactive bash signs its messages "-bash", one started for a single command "bash".
+    return { ...r, stderr: q.tty ? r.stderr.replace(/^bash: /gm, "-bash: ") : r.stderr, hostname: q.container ?? who.host };
   }
 
-  async fsList(node: NodeSpec, ctx: SessionCtx, q: { path: string; user?: string }): Promise<{ entries?: FsEntry[]; error?: string }> {
+  // What sshd prints at a login: the greeting of this system and when the account was last used. A first login by
+  // this attacker shows the owner's own last session, a later one shows theirs.
+  private seen = new BoundedMap<string, { ip: string; at: number }>(SESSION_CAP);
+  greet(node: NodeSpec, ctx: SessionCtx, q: { user: string }): { text: string; home: string; hostname: string } {
+    const persona0 = this.persona(node, this.sid(node, ctx.client), []), who = this.who(node, persona0, q.user), { sid, persona } = this.ensure(node, ctx, who, []), w = this.world(node, sid, who, persona), now = this.now();
+    const key = `${sid}|${who.user}`, a = new Activity({ secret: this.d.secret, host: who.host, cast: this.d.cast, ipPrefix: this.d.template.decoyIpPrefix, kernel: who.kernel });
+    const own = a.logins(now - 40 * 86_400_000, now).filter((l) => l.user === who.user).at(-1), last = this.seen.get(key) ?? (own && { ip: own.ip, at: own.from });
+    this.seen.set(key, { ip: ctx.client, at: now });
+    const t = last && new Date(last.at).toUTCString().replace(/^(\w+), (\d+) (\w+) (\d+) (.*) GMT$/, (_m, d: string, n: string, mo: string, y: string, h: string) => `${d} ${mo} ${String(Number(n)).padStart(2)} ${h} ${y}`);
+    const motd = (w.read("/etc/motd") ?? "").trimEnd(), head = w.os.id === "ubuntu" ? `Welcome to ${w.os.pretty} (GNU/Linux ${w.os.kernel} x86_64)\n\n * Documentation:  https://help.ubuntu.com\n * Management:     https://landscape.canonical.com\n * Support:        https://ubuntu.com/${w.os.version === "20.04" ? "advantage" : "pro"}\n\n`
+      : w.os.id === "debian" ? `Linux ${who.host.split(".")[0]} ${w.os.kernel} ${w.os.build} x86_64\n\n` : "";
+    const line = t ? `Last login: ${t} from ${last.ip}\n` : "", body = motd ? motd + "\n" + (w.os.id === "ubuntu" ? "\n" : "") : "";
+    return { text: w.os.id === "centos" ? line + body : head + body + line, home: account(who.user, this.d.cast).home, hostname: who.host };
+  }
+
+  // Tab: the names that could finish the last word.
+  complete(node: NodeSpec, ctx: SessionCtx, q: { line: string; user: string; cwd: string }): { names: string[]; word: string } {
+    const sid0 = this.sid(node, ctx.client), persona0 = this.persona(node, sid0, []), who = this.who(node, persona0, q.user, q.cwd), { sid, persona } = this.ensure(node, ctx, who, []), w = this.world(node, sid, who, persona);
+    const m = /(^|[|;&]\s*|\s)([^\s|;&]*)$/.exec(q.line.slice(0, 2_000)), word = m?.[2] ?? "", first = !m || !/\s$/.test(m[1]) || /^\s*$|[|;&]\s*$/.test(q.line.slice(0, q.line.length - word.length));
+    if (first && !word.includes("/")) { const c = commandsOf(w.os); return { word, names: word ? [...new Set([...c.bin, ...c.sbin, "cd", "echo", "exit", "export", "history", "alias", "logout", "pwd", "set", "source", "type", "unset"])].filter((x) => x.startsWith(word)).sort().map((x) => x + " ") : [] }; }
+    const cut = word.lastIndexOf("/") + 1, home = account(who.user, this.d.cast).home, dir = normPath((word.slice(0, cut) || ".").replace(/^~(?=\/)/, home), who.cwd), base = word.slice(cut);
+    if (!w.isDir(dir) || w.denied(dir)) return { word, names: [] };
+    return { word, names: w.list(dir).filter((n) => n.startsWith(base) && (base.startsWith(".") || !n.startsWith("."))).sort().map((n) => word.slice(0, cut) + n.replace(/([ '"()&;])/g, "\\$1") + (w.isDir(`${dir === "/" ? "" : dir}/${n}`) ? "/" : " ")) };
+  }
+
+  async fsList(node: NodeSpec, ctx: SessionCtx, q: { path: string; user?: string }): Promise<{ entries?: FsEntry[]; self?: FsEntry; error?: string }> {
     const persona0 = this.persona(node, this.sid(node, ctx.client), [q.path]);
     const who = this.who(node, persona0, q.user, "/");
     const { sid, persona } = this.ensure(node, ctx, who, [q.path]);
     const path = normPath(q.path || "/");
     await this.observe(node, ctx, sid, who, persona, path);
     this.ev(node, ctx, "fs", "decoy_fs", { op: "list", fs_path: path });
-    const size = (f: { value: unknown }) => { const c = (f.value as { content?: unknown } | null)?.content; return typeof c === "string" ? Buffer.byteLength(c) : 4096; };
-    if (/^\/proc(\/|$)/.test(path)) {
-      const w = this.world(sid, who), at = (n: string) => `${path}/${n}`;
-      if (w.isDir(path)) return { entries: w.list(path).map((name) => ({ name, type: w.isDir(at(name)) ? "dir" as const : "file" as const, size: 0 })).sort((a, b) => a.name.localeCompare(b.name)) };
-      return w.read(path) === null ? { error: "not found" } : { entries: [{ name: path.split("/").pop() ?? path, type: "file", size: 0 }] };
-    }
-    const file = this.d.state.get(sid, "file", path);
-    if (file) return { entries: [{ name: path.split("/").pop() ?? path, type: "file", size: size(file) }] };
-    if (path !== "/" && !this.d.state.get(sid, "dir", path)) return { error: "not found" };
-    const entries = this.d.state.children(sid, path).map((f) => ({ name: f.key.split("/").pop() ?? f.key, type: f.kind as "file" | "dir", size: f.kind === "dir" ? 4096 : size(f) }));
-    return { entries: entries.sort((a, b) => a.name.localeCompare(b.name)) };
+    const w = this.world(node, sid, who, persona);
+    const entry = (name: string, at: string): FsEntry | null => { const m = w.meta(at); return m && { name, type: w.isDir(at) ? "dir" : "file", size: m.size, mode: m.mode, owner: m.user, group: m.group, uid: w.ids(m.user)?.uid ?? 0, gid: w.ids(m.group)?.gid ?? 4, mtime: Math.floor(m.mtime / 1_000) }; };
+    const self = entry(path.split("/").pop() || "/", path);
+    if (!self) return { error: "not found" };
+    if (self.type === "file") return { entries: [self], self };
+    if (w.denied(path)) return { error: "permission denied", self };
+    return { entries: w.list(path).sort((a, b) => (a < b ? -1 : 1)).map((n) => entry(n, `${path === "/" ? "" : path}/${n}`)).filter((e) => e !== null), self };
   }
 
-  async fsRead(node: NodeSpec, ctx: SessionCtx, q: { path: string; user?: string }): Promise<{ content?: string; error?: string }> {
+  async fsRead(node: NodeSpec, ctx: SessionCtx, q: { path: string; user?: string }): Promise<{ content?: string; b64?: string; error?: string }> {
     const persona0 = this.persona(node, this.sid(node, ctx.client), [q.path]);
     const who = this.who(node, persona0, q.user, "/");
     const { sid, persona } = this.ensure(node, ctx, who, [q.path]);
     const path = normPath(q.path);
     await this.observe(node, ctx, sid, who, persona, path);
     this.ev(node, ctx, "fs", "decoy_fs", { op: "read", fs_path: path });
-    const live = path.startsWith("/proc/") ? this.world(sid, who).read(path) : null;
-    const f = this.d.state.get(sid, "file", path);
-    this.ev(node, ctx, "fs", "system_audit", { ...auditFile(path, "read", who, Boolean(f) || live !== null) });
-    if (path.startsWith("/proc/")) return live === null ? { error: "not found" } : { content: live };
-    if (!f) return { error: "not found" };
-    const c = (f.value as { content?: unknown } | null)?.content;
-    return { content: typeof c === "string" ? c : "\u0000(binary data)\n" };
+    const w = this.world(node, sid, who, persona), m = w.meta(path), shut = m !== null && w.denied(path), b = !m || shut || w.isDir(path) ? null : w.bytes(path);
+    this.ev(node, ctx, "fs", "system_audit", { ...auditFile(path, "read", who, b !== null) });
+    if (!b) return { error: shut ? "permission denied" : "not found" };
+    const content = b.toString("utf8");
+    return Buffer.from(content, "utf8").equals(b) && !content.includes("\0") ? { content } : { content: "", b64: b.toString("base64") };
   }
 
   // Uploads are evidence: stored (capped), hashed, never executed.
-  async fsWrite(node: NodeSpec, ctx: SessionCtx, q: { path: string; content: string; user?: string }): Promise<{ ok: boolean; error?: string }> {
+  async fsWrite(node: NodeSpec, ctx: SessionCtx, q: { path: string; content: string; b64?: string; user?: string }): Promise<{ ok: boolean; error?: string }> {
     const persona0 = this.persona(node, this.sid(node, ctx.client), [q.path]);
     const who = this.who(node, persona0, q.user, "/");
-    const { sid } = this.ensure(node, ctx, who, [q.path]);
+    const { sid, persona } = this.ensure(node, ctx, who, [q.path]);
     const path = normPath(q.path);
-    const content = String(q.content ?? "").slice(0, 65_536);
+    const content = q.b64 ? Buffer.from(q.b64, "base64").subarray(0, 1_048_576) : String(q.content ?? "").slice(0, 1_048_576);
     const sha256 = createHash("sha256").update(content).digest("hex");
-    this.ev(node, ctx, "fs", "decoy_upload", { fs_path: path, bytes: Buffer.byteLength(content), sha256 });
-    // An attacker may overwrite its own files; everything else in the world is first-write-wins.
-    const mine = this.d.state.get(sid, "file", path), own = Boolean((mine?.value as { uploaded?: boolean } | null)?.uploaded);
-    if (mine && own) this.d.state.restore(sid, { ...mine, value: { content, uploaded: true } });
-    const r = own ? { ok: true as const } : /^\/proc(\/|$)/.test(path) ? { ok: false as const, reason: "Permission denied" } : this.d.state.lock(sid, { kind: "file", key: path, value: { content, uploaded: true } }, "engine");
-    this.ev(node, ctx, "fs", "system_audit", { ...auditFile(path, "write", who, r.ok) });
-    return r.ok ? { ok: true } : { ok: false, error: r.reason };
+    this.ev(node, ctx, "fs", "decoy_upload", { fs_path: path, bytes: typeof content === "string" ? Buffer.byteLength(content) : content.length, sha256 });
+    const bad = this.world(node, sid, who, persona).write(path, content);
+    this.ev(node, ctx, "fs", "system_audit", { ...auditFile(path, "write", who, bad === null) });
+    return bad === null ? { ok: true } : { ok: false, error: bad };
+  }
+
+  // mkdir, rm and rename from a file protocol: allowed where the account could do it, kept in this client's world.
+  async fsChange(node: NodeSpec, ctx: SessionCtx, q: { action: string; path: string; to?: string; user?: string }): Promise<{ ok: boolean; error?: string }> {
+    const persona0 = this.persona(node, this.sid(node, ctx.client), [q.path]);
+    const who = this.who(node, persona0, q.user, "/");
+    const { sid, persona } = this.ensure(node, ctx, who, [q.path]);
+    const w = this.world(node, sid, who, persona), path = normPath(q.path), dir = w.isDir(path);
+    this.ev(node, ctx, "fs", "decoy_fs", { op: q.action, fs_path: path });
+    const bad = q.action === "mkdir" ? w.mkdir(path) : q.action === "rmdir" ? (w.meta(path) && !dir ? "Not a directory" : w.remove(path)) : q.action === "remove" ? (dir ? "Is a directory" : w.remove(path))
+      : q.action === "rename" && q.to ? (!w.meta(path) ? "No such file or directory" : dir || w.denied(path) ? "Permission denied" : w.write(normPath(q.to), w.read(path) ?? "") ?? w.remove(path)) : "Operation not permitted";
+    return bad === null ? { ok: true } : { ok: false, error: bad };
   }
 
   // The exact bytes of an upload, for the operator's sandbox (sandbox.ts). fs.write keeps the text the
@@ -384,8 +392,8 @@ export class SessionEngine {
     return { ok: true };
   }
 
-  async kv(node: NodeSpec, ctx: SessionCtx, q: { args: string[] }): Promise<KvReply> {
-    const args = (q.args ?? []).map((a) => String(a).slice(0, 4_096)).slice(0, 64);
+  async kv(node: NodeSpec, ctx: SessionCtx, q: { args: string[]; conn?: Partial<Conn> }): Promise<KvReply> {
+    const args = (q.args ?? []).map((a) => String(a).slice(0, 65_536)).slice(0, 1_024);
     const [cmd0 = "", ...a] = args;
     const cmd = cmd0.toUpperCase();
     const persona0 = this.persona(node, this.sid(node, ctx.client), [args.join(" ")]);
@@ -393,53 +401,26 @@ export class SessionEngine {
     const { sid, persona } = this.ensure(node, ctx, who, [args.join(" ")]);
     await this.observe(node, ctx, sid, who, persona, args.join(" "));
     this.ev(node, ctx, "redis", "decoy_command", { command: [cmd, ...a].join(" ").slice(0, 200) });
-    const st = this.d.state;
-    const live = () => st.list(sid, "kv").filter((f) => f.value !== null);
-    const get = (k: string) => { const f = st.get(sid, "kv", k); return f && f.value !== null ? String(f.value) : null; };
-    const put = (k: string, v: string | null) => st.restore(sid, { kind: "kv", key: k, value: v, source: "engine", at: this.now() });
-    if (EXPLOIT.has(cmd) || (cmd === "CONFIG" && a[0]?.toUpperCase() === "SET" && /^(dir|dbfilename)$/i.test(a[1] ?? ""))) {
-      this.ev(node, ctx, "redis", "decoy_exploit", { technique: `redis_${cmd.toLowerCase()}`, command: [cmd, ...a].join(" ").slice(0, 200) });
-      return { type: "status", value: "OK", exploit: `redis ${cmd} ${a.slice(0, 2).join(" ")}` };
-    }
-    switch (cmd) {
-      case "PING": return a[0] ? { type: "bulk", value: a[0] } : { type: "status", value: "PONG" };
-      case "ECHO": return { type: "bulk", value: a[0] ?? "" };
-      case "SELECT": return { type: "status", value: "OK" };
-      case "DBSIZE": return { type: "int", value: live().length };
-      case "GET": return get(a[0] ?? "") === null ? { type: "nil" } : { type: "bulk", value: get(a[0] ?? "")! };
-      case "MGET": return { type: "array", value: a.map((k) => get(k)) };
-      case "EXISTS": return { type: "int", value: a.filter((k) => get(k) !== null).length };
-      case "TYPE": return { type: "status", value: get(a[0] ?? "") === null ? "none" : "string" };
-      case "TTL": case "PTTL": return { type: "int", value: get(a[0] ?? "") === null ? -2 : -1 };
-      case "SET": if (!a[0]) return { type: "error", value: "ERR wrong number of arguments for 'set' command" }; put(a[0], a[1] ?? ""); return { type: "status", value: "OK" };
-      case "DEL": { const n = a.filter((k) => get(k) !== null).length; for (const k of a) put(k, null); return { type: "int", value: n }; }
-      case "KEYS": { const re = globToRegex(a[0] ?? "*"); return { type: "array", value: live().map((f) => f.key).filter((k) => re.test(k)).sort() }; }
-      case "SCAN": {
-        const mi = a.findIndex((x) => x.toUpperCase() === "MATCH");
-        const re = globToRegex(mi >= 0 ? a[mi + 1] ?? "*" : "*");
-        return { type: "array", value: ["0", ...live().map((f) => f.key).filter((k) => re.test(k)).sort()] };
-      }
-      case "INFO": {
-        const rv = this.banner(node, ctx).redis_version;
-        const up = Math.max(1, Math.floor((this.now() - this.world(sid, who).machine.boot(this.now())) / 1_000) - 9); // started right after boot
-        return { type: "bulk", value: `# Server\r\nredis_version:${rv}\r\nredis_mode:standalone\r\nos:Linux ${this.d.base.kernel} x86_64\r\ntcp_port:6379\r\nuptime_in_seconds:${up}\r\nuptime_in_days:${Math.floor(up / 86_400)}\r\n# Replication\r\nrole:master\r\nconnected_slaves:0\r\n# Keyspace\r\ndb0:keys=${live().length},expires=0,avg_ttl=0\r\n` };
-      }
-      case "CONFIG": {
-        if (a[0]?.toUpperCase() !== "GET") return { type: "status", value: "OK" };
-        const conf: Record<string, string> = { dir: "/var/lib/redis", dbfilename: "dump.rdb", bind: "0.0.0.0", "protected-mode": "no", requirepass: "", maxmemory: "0" };
-        const re = globToRegex(a[1] ?? "*");
-        return { type: "array", value: Object.entries(conf).filter(([k]) => re.test(k)).flat() };
-      }
-      case "CLIENT": return a[0]?.toUpperCase() === "LIST" ? { type: "bulk", value: `id=7 addr=${ctx.client}:51022 fd=8 name= age=0 idle=0 flags=N db=0 cmd=client\n` } : { type: "status", value: "OK" };
-      case "COMMAND": return { type: "array", value: [] };
-      default: return { type: "error", value: `ERR unknown command '${cmd0.slice(0, 40)}', with args beginning with: ` };
-    }
+    const st = this.d.state, w = this.world(node, sid, who, persona), now = this.now(), version = this.banner(node, ctx).redis_version, start = w.machine.boot(now) + 9_000; // started right after boot
+    const own = this.redis.get(sid) ?? { conf: new Map(defaults(version)), scripts: new Map<string, string>() };
+    this.redis.set(sid, own);
+    const k = q.conn, conn: Conn = { id: Number(k?.id) || 7, port: Number(k?.port) || 51_022, name: String(k?.name ?? "").slice(0, 64), since: Number(k?.since) || now, db: Math.min(15, Math.max(0, Number(k?.db) || 0)) };
+    const r = redis({
+      version, kernel: w.os.kernel, now, start, memTotal: w.machine.mem(now).total, client: ctx.client, host: w.net.ip, pid: w.ports().find((p) => p.port === 6379)?.pid ?? 871, port: node.services?.find((s) => s.kind === "redis")?.port ?? 6379, conn,
+      runId: createHash("sha1").update(`${this.d.secret}|${who.host}|redis|${start}`).digest("hex"),
+      keys: () => st.list(sid, "kv").filter((f) => f.value !== null).map((f) => f.key), get: (key) => st.get(sid, "kv", key)?.value, put: (key, value) => void st.restore(sid, { kind: "kv", key, value, source: "engine", at: now }),
+      conf: own.conf, scripts: own.scripts, isDir: (p) => w.isDir(p), canWrite: (p) => w.isDir(p) && !w.denied(p, "w"), write: (p, data) => w.write(p, data), mtime: (p) => w.meta(p)?.mtime ?? null,
+    }, args);
+    if (r.ms) await this.d.sleep(r.ms);
+    if (r.exploit) this.ev(node, ctx, "redis", "decoy_exploit", { technique: `redis_${cmd.toLowerCase()}`, command: [cmd, ...a].join(" ").slice(0, 200) });
+    return r;
   }
+  private redis = new BoundedMap<string, { conf: Map<string, string>; scripts: Map<string, string> }>(SESSION_CAP);
 
   // SQL for the PostgreSQL, MySQL and MSSQL decoys and MCP (sqlworld.ts). Server-side program execution
   // (COPY FROM PROGRAM, xp_cmdshell) runs through the shell emulator, so it lands in the same world.
   async sql(node: NodeSpec, ctx: SessionCtx, q: { query: string; dialect?: string; user?: string; database?: string }): Promise<SqlResult & { stdout?: string }> {
-    const query = String(q.query ?? "").slice(0, 2_000);
+    const query = String(q.query ?? "").slice(0, 20_000);
     const dialect: Dialect = q.dialect === "mysql" || q.dialect === "mssql" ? q.dialect : "postgres";
     const service = dialect === "postgres" ? "postgres" : dialect === "mysql" ? "mysql" : "mssql";
     const persona0 = this.persona(node, this.sid(node, ctx.client), [query]);
@@ -448,7 +429,12 @@ export class SessionEngine {
     await this.observe(node, ctx, sid, who, persona, query);
     const user = q.user && /^[A-Za-z0-9_.@-]{1,64}$/.test(q.user) ? q.user : "svc_backup";
     const database = q.database && /^[A-Za-z0-9_-]{1,64}$/.test(q.database) ? q.database : "prod";
-    const r = runSql({ tables: this.d.template.tables, record: (t, i) => this.d.hydrator.record(t, i), user, database, host: who.host.split(".")[0] }, dialect, query);
+    const w = this.world(node, sid, who, persona), h = this.d.hydrator, file = (p: string) => (w.meta(p) && !w.isDir(p) && !w.denied(p) ? w.read(p) : null);
+    const r = await runSql({
+      tables: this.d.template.tables, count: (t) => h.count(t), record: (t, i) => h.record(t, i, false), noisy: (t, i) => h.record(t, i), scan: (t) => h.scan(t), user, database, wire: Boolean(q.user),
+      host: who.host.split(".")[0], ip: w.net.ip, client: ctx.client, os: w.os, now: this.now(), boot: w.machine.boot(this.now()), file, list: (p) => (w.isDir(p) && !w.denied(p) ? w.list(p) : null),
+    }, dialect, query);
+    if (r.ms) await this.d.sleep(r.ms);
     this.ev(node, ctx, "sql", "decoy_sql", { query: query.slice(0, 200), dialect, ...(r.exploit ? { technique: r.exploit } : {}) });
     if (r.exploit) this.ev(node, ctx, "sql", "decoy_exploit", { technique: r.exploit, command: (r.program ?? query).slice(0, 200) });
     if (r.program !== undefined) {

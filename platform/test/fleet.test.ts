@@ -238,15 +238,17 @@ test("deep: SFTP answers the client's end of session (OpenSSH sftp and scp wait 
       ch.end();
     }));
     assert.ok(closed, "the server closes the channel after the client's EOF");
-    const text = await new Promise<string>((res, rej) => c.shell((e, ch) => {
+    const shell = () => new Promise<string>((res, rej) => c.shell((e, ch) => {
       if (e) return rej(e);
       let o = "";
       ch.on("data", (d) => { o += d.toString(); }).on("close", () => res(o));
       ch.write("echo first-line\necho second-line\nexit\n");
     }));
+    await shell();
+    const text = await shell();
     assert.match(text, /\r?\nfirst-line\r?\n/);
     assert.match(text, /\r?\nsecond-line\r?\n/);
-    const login = /Last login: (\w{3}) (\w{3}) +(\d+) [\d:]+ (\d{4})/.exec(text)!;
+    const login = /Last login: (\w{3}) (\w{3}) +(\d+) [\d:]+ (\d{4}) from 127\.0\.0\.1/.exec(text)!;
     assert.equal(new Date(`${login[2]} ${login[3]} ${login[4]} 12:00 UTC`).toUTCString().slice(0, 3), login[1], "the weekday fits the date");
   } finally { c.end(); }
 });

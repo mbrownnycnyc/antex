@@ -14,7 +14,7 @@ import { engineClient, nodeSpec } from "./engineClient.ts";
 import { base, track, type DeepCtx, type TrackedServer } from "./deep.ts";
 import { loadSsh2, sshServer } from "./sshd.ts";
 import { buildDecoy } from "./services.ts";
-import { nodeHostKeyPem } from "./hostkey.ts";
+import { nodeHostKeyPem, nodeHostKeys } from "./hostkey.ts";
 import type { EdgeRuntime } from "../edge/runtime.ts";
 
 export type FleetScope = "same_host" | "adjacent" | "all";
@@ -90,7 +90,9 @@ export class DecoyFleet {
 
   private ctxFor(node: DecoyNode): DeepCtx {
     const current = () => this.nodes.get(node.id) ?? node;
-    const call = engineClient({ url: this.o.engineUrl, token: this.o.edgeToken, node: () => nodeSpec(current()), stateOf: (c) => this.o.rt.classifier.record(c).state });
+    let keys: string[] | undefined; // the SSH host keys, for /etc/ssh of the host the engine shows
+    if (node.services.some((s) => s.kind === "ssh")) void nodeHostKeys(this.o.secret, node.id).then((k) => { keys = k.lines; });
+    const call = engineClient({ url: this.o.engineUrl, token: this.o.edgeToken, node: () => ({ ...nodeSpec(current()), host_keys: keys }), stateOf: (c) => this.o.rt.classifier.record(c).state });
     return {
       node: current, call, secret: this.o.secret,
       emit: (e) => this.emit({ ...e, client: String((e as { client?: unknown }).client ?? "unknown") }),
@@ -143,8 +145,9 @@ export class DecoyFleet {
       case "ssh": {
         const ssh2 = await loadSsh2();
         if (!ssh2) throw new Error("the ssh2 package is missing from this image: rebuild it with the current deploy/Dockerfile");
+        const keys = await nodeHostKeys(this.o.secret, ctx.node().id);
         const banner = (deep ? (await ctx.call<{ ssh: string }>("banner", "0.0.0.0"))?.ssh : null) ?? "SSH-2.0-OpenSSH_8.9p1 Ubuntu-3ubuntu0.10";
-        return [track(sshServer(ctx, ssh2, { hostKeyPem: nodeHostKeyPem(this.o.secret, ctx.node().id), banner, engage: deep }))];
+        return [track(sshServer(ctx, ssh2, { hostKeyPem: nodeHostKeyPem(this.o.secret, ctx.node().id), hostKeys: keys.pems, banner, engage: deep }))];
       }
       case "http": return this.httpDecoy(svc, ctx, deep);
     }
@@ -163,10 +166,13 @@ export class DecoyFleet {
         t.touched();
         t.emit({ event: "decoy_command", command: `${req.method} ${String(req.url).slice(0, 180)}` });
       }
-      res.setHeader("server", b?.http_server ?? "nginx/1.18.0 (Ubuntu)");
+      const software = b?.http_server ?? "nginx/1.18.0 (Ubuntu)", apache = /^apache/i.test(software);
+      res.setHeader("server", software);
+      // The error page of the server the header names.
+      const missing = () => { const at = String(req.headers.host ?? b?.hostname ?? "localhost").split(":"); res.writeHead(404, { "content-type": apache ? "text/html; charset=iso-8859-1" : "text/html" }); res.end(apache ? `<!DOCTYPE HTML PUBLIC "-//IETF//DTD HTML 2.0//EN">\n<html><head>\n<title>404 Not Found</title>\n</head><body>\n<h1>Not Found</h1>\n<p>The requested URL was not found on this server.</p>\n<hr>\n<address>${esc(software)} Server at ${esc(at[0])} Port ${esc(at[1] ?? "80")}</address>\n</body></html>\n` : `<html>\r\n<head><title>404 Not Found</title></head>\r\n<body>\r\n<center><h1>404 Not Found</h1></center>\r\n<hr><center>${esc(software)}</center>\r\n</body>\r\n</html>\r\n`); };
       const url = (req.url ?? "/").split("?")[0];
       if (url === "/robots.txt") { res.writeHead(200, { "content-type": "text/plain" }); return res.end("User-agent: *\nDisallow: /admin/\n"); }
-      if (url === "/favicon.ico") { res.writeHead(404, { "content-type": "text/html" }); return res.end("<html><head><title>404 Not Found</title></head><body><center><h1>404 Not Found</h1></center><hr><center>nginx/1.18.0 (Ubuntu)</center></body></html>\n"); }
+      if (!/^\/(|login|index\.html|admin\/?)$/.test(url)) { req.resume(); return missing(); }
       if (req.method === "POST") { req.resume(); res.writeHead(401, { "content-type": "text/html; charset=utf-8" }); return res.end(`<!doctype html><title>${esc(title)}</title><p>Invalid username or password.</p>`); }
       res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
       res.end(`<!doctype html><html><head><title>${esc(title)}</title></head><body><h1>${esc(title)}</h1><form method="post" action="/login"><label>Username <input name="u"></label><label>Password <input name="p" type="password"></label><button>Sign in</button></form><p>${esc(b?.hostname ?? "")}</p></body></html>`);

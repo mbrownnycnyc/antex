@@ -42,9 +42,29 @@ export class Hydrator {
   readonly secret: string;
   private reverse = new Map<string, Map<number, number[]>>();
 
-  constructor(template: Template, secret: string) {
+  private now: () => number;
+  private plain = new Map<string, Rec[]>();
+
+  constructor(template: Template, secret: string, now: () => number = Date.now) {
     this.template = template;
     this.secret = secret;
+    this.now = now;
+  }
+
+  // How many rows a table has today: it goes on growing after the last date of the template.
+  count(name: string): number {
+    const spec = this.table(name), growth = (t: TableSpec): number => Math.max(1, ...Object.values(t.fields).map((f) => (f.kind === "date" ? Math.floor(((this.now() - Date.parse(f.from)) / (Date.parse(f.to) - Date.parse(f.from))) * t.rows) / t.rows : f.kind === "fk" ? growth(this.table(f.table)) : 1)));
+    return Math.floor(spec.rows * Math.min(4, growth(spec)) + 1e-6);
+  }
+
+  // All rows of a table without the noise, for queries that must look at each one; null when it is too large.
+  // Built in slices, so that a full scan never blocks the engine.
+  async scan(name: string): Promise<Rec[] | null> {
+    const n = this.count(name), have = this.plain.get(name) ?? [];
+    if (n > 250_000) return null;
+    this.plain.set(name, have);
+    while (have.length < n) { for (let i = 0; i < 1_000 && have.length < n; i++) have.push(this.record(name, have.length, false)); await new Promise<void>((r) => setImmediate(r)); }
+    return have.length > n ? have.slice(0, n) : have;
   }
 
   table(name: string): TableSpec {
@@ -54,17 +74,18 @@ export class Hydrator {
   }
 
   // index is 0-based; id is index + 1. Defined for every index, so tables never end (T1/T6).
-  record(table: string, index: number): Rec {
+  record(table: string, index: number, noise = true): Rec {
     const spec = this.table(table);
     const r = rngFor(this.secret, this.template.id, table, index);
     const seed = spec.seeds?.[index];
     const out: Rec = {};
-    let person: [string, string] | undefined;
+    const known = typeof seed?.name === "string" ? seed.name.toLowerCase().split(" ") : [];
+    let person: [string, string] | undefined = known.length === 2 ? [known[0], known[1]] : undefined; // the address of a seeded person carries that name
     for (const [name, f] of Object.entries(spec.fields)) {
       if (seed && name in seed && f.kind !== "id" && f.kind !== "fk") { out[name] = seed[name]; continue; }
       out[name] = this.value(f, r, spec, index, () => (person ??= [r.pick(FIRST), r.pick(LAST)]));
     }
-    if (this.template.noise?.enabled) Object.assign(out, this.noise(r, index));
+    if (noise && this.template.noise?.enabled) Object.assign(out, this.noise(r, index));
     return out;
   }
 
@@ -81,8 +102,10 @@ export class Hydrator {
       case "int": return r.int(f.min, f.max);
       case "money": return Math.round((f.min + r.next() * (f.max - f.min)) * 100) / 100;
       case "date": {
-        const a = Date.parse(f.from), b = Date.parse(f.to);
-        return new Date(a + Math.floor(r.next() * (b - a))).toISOString();
+        const a = day(f.from), b = day(f.to);
+        // Rows are numbered as they are written, so a later id has a later date, up to today: a live table.
+        const step = (b - a) / spec.rows, t = a + Math.floor((index + r.next()) * step);
+        return new Date(t > this.now() || t > b + 50 * 365 * 86_400_000 ? a + ((t - a) % (b - a)) : t).toISOString();
       }
       case "name": { const [fi, la] = who(); return `${cap(fi)} ${cap(la)}`; }
       case "email": { const [fi, la] = who(); return `${fi}.${la}${index % 97}@${r.pick(this.template.domains)}`; }
@@ -136,6 +159,9 @@ export class Hydrator {
     return idx.get(parentId) ?? [];
   }
 }
+
+const days = new Map<string, number>();
+const day = (s: string): number => { let t = days.get(s); if (t === undefined) days.set(s, (t = Date.parse(s))); return t; };
 
 function weighted(r: Rng, values: string[], weights?: number[]): string {
   if (!weights || weights.length !== values.length) return r.pick(values);

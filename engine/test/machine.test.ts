@@ -105,7 +105,7 @@ test("free, /proc, ps, w, nproc and Redis agree with each other", async () => {
 test("/proc through file access: live content, size 0, read only, unknown paths absent", async () => {
   const eng = createEngine(testConfig(), { now: () => T }), s = eng.sessions, n = node("n1"), c = ctx("c1");
   assert.match((await s.fsRead(n, c, { path: "/proc/meminfo" })).content ?? "", /^MemTotal:/);
-  assert.deepEqual((await s.fsList(n, c, { path: "/proc" })).entries?.find((e) => e.name === "meminfo"), { name: "meminfo", type: "file", size: 0 });
+  assert.equal((await s.fsList(n, c, { path: "/proc" })).entries?.find((e) => e.name === "meminfo")?.size, 0);
   assert.equal((await s.fsRead(n, c, { path: "/proc/nope" })).error, "not found");
   assert.equal((await s.fsWrite(n, c, { path: "/proc/meminfo", content: "x" })).ok, false);
   assert.match((await s.fsRead(n, c, { path: "/proc/meminfo" })).content ?? "", /^MemTotal:/);
@@ -128,5 +128,5 @@ test("`last` shows a recent reboot, so it does not contradict `uptime`", async (
 
 test("unknown options are not answered wrongly", () => {
   const st = new StateStore(), w = worldOf(st, "a", { user: "root", uid: 0, host: "h", kernel: K, cwd: "/" }, "secret-secret-secret", T);
-  for (const c of ["free --bogus", "ps --forest -o pid", "uptime --bogus"]) assert.equal(runLocal(c, w), null, c);
+  for (const c of ["free --bogus", "ps --bogus", "uptime --bogus"]) assert.equal(runLocal(c, w), null, c);
 });

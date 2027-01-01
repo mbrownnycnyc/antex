@@ -2,8 +2,10 @@
 // logins and mail. Everything is a pure function of (secret, host, person, day), cut off at "now". So
 // history is there when an attacker arrives, new lines appear while it stays, and a line that was once
 // shown never changes. Logs rotate weekly like logrotate, which is why old lines may move to `.1`.
+import { createHash } from "node:crypto";
 import { rngFor } from "./rng.ts";
 import { bootLine, Machine } from "./machine.ts";
+import { passwdFile } from "./host.ts";
 import type { Habit, Person } from "./people.ts";
 import type { StateStore } from "./state.ts";
 
@@ -45,7 +47,7 @@ export class Activity {
 
   // One person's logins and commands on one UTC day.
   private day(p: Person, d: number): { logins: Login[]; commands: Command[] } {
-    if (weekday(d) === 0 || weekday(d) === 6) return { logins: [], commands: [] };
+    if (weekday(d) === 0 || weekday(d) === 6 || /^\d+-(01-01|12-2[456])/.test(new Date(d).toISOString())) return { logins: [], commands: [] };
     const r = rngFor(this.secret, "activity", this.host, p.user, d);
     if (r.chance(0.12)) return { logins: [], commands: [] }; // a day off
     const logins: Login[] = [], commands: Command[] = [];
@@ -88,7 +90,7 @@ export class Activity {
     }
     for (const d of this.days(from, now)) {
       const at = d + 2 * 3_600_000 + 14 * MIN; // the nightly backup every other decoy file mentions
-      if (at <= now) lines.push([at, `${stamp(at)} ${host} CRON[${3_000 + (d / DAY) % 900}]: pam_unix(cron:session): session opened for user svc_backup by (uid=0)`]);
+      if (at <= now) lines.push([at, `${stamp(at)} ${host} CRON[${3_000 + (d / DAY * 7_919) % 24_000}]: pam_unix(cron:session): session opened for user svc_backup by (uid=0)`]);
     }
     return lines.sort((a, b) => a[0] - b[0]).map(([, l]) => l + "\n").join("");
   }
@@ -100,7 +102,7 @@ export class Activity {
   }
 
   last(now: number): string {
-    const logins = this.logins(now - 10 * DAY, now).reverse().slice(0, 40);
+    const since = weekStart(now) - 21 * DAY + 6 * 3_600_000 + 25 * MIN + 7_000, logins = this.logins(since, now).filter((l) => l.from >= since).reverse();
     const rows = logins.map((l) => {
       const t = new Date(l.from);
       const when = `${WD[t.getUTCDay()]} ${MO[t.getUTCMonth()]} ${String(t.getUTCDate()).padStart(2)} ${hm(l.from)}`;
@@ -109,8 +111,8 @@ export class Activity {
     });
     // A recent reboot belongs in this list, or `last` contradicts `uptime`.
     const boot = this.kernel ? new Machine(this.secret, this.host, this.kernel).boot(now) : 0, older = logins.findIndex((l) => l.from < boot);
-    if (boot > now - 10 * DAY) rows.splice(older < 0 ? rows.length : older, 0, bootLine(boot, this.kernel));
-    return rows.concat("", `wtmp begins ${new Date(weekStart(now) - 21 * DAY).toUTCString().replace(/^(\w+), (\d+) (\w+) (\d+) (.*) GMT$/, "$1 $3 $2 $5 $4")}`).join("\n") + "\n";
+    if (boot > since) rows.splice(older < 0 ? rows.length : older, 0, bootLine(boot, this.kernel));
+    return rows.concat("", `wtmp begins ${new Date(since).toUTCString().replace(/^(\w+), 0?(\d+) (\w+) (\d+) (.*) GMT$/, (_x, a: string, b: string, c: string, y: string, t: string) => `${a} ${c} ${b.padStart(2)} ${t} ${y}`)}`).join("\n") + "\n";
   }
 
   who(now: number): string {
@@ -133,12 +135,13 @@ export class Activity {
     return out;
   }
 
-  passwd(extra: { user: string; uid: number }): string {
-    const sys = ["root:x:0:0:root:/root:/bin/bash", "daemon:x:1:1:daemon:/usr/sbin:/usr/sbin/nologin", "www-data:x:33:33:www-data:/var/www:/usr/sbin/nologin", "sshd:x:109:65534::/run/sshd:/usr/sbin/nologin", "postgres:x:114:120:PostgreSQL administrator:/var/lib/postgresql:/bin/bash"];
-    const svc = [`svc_backup:x:1002:1002:nightly backup:/var/backups:/bin/bash`];
-    if (extra.uid !== 0 && extra.user !== "svc_backup" && !sys.some((s) => s.startsWith(extra.user + ":")) && !this.cast.some((p) => p.user === extra.user)) svc.unshift(`${extra.user}:x:${extra.uid}:${extra.uid}::/home/${extra.user}:/bin/bash`);
-    return [...sys, ...svc, ...this.cast.map((p) => `${p.user}:x:${p.uid}:${p.uid}:${p.name}, ${p.role}:/home/${p.user}:/bin/bash`)].join("\n") + "\n";
+  // They log in with a key (auth.log), so the key is there. The bytes are ours: nobody holds the private half.
+  authorizedKey(p: Person): string {
+    const key = createHash("sha256").update(`${this.secret}|authorized|${p.user}`).digest(), head = Buffer.from("0000000b7373682d6564323535313900000020", "hex");
+    return `ssh-ed25519 ${Buffer.concat([head, key]).toString("base64")} ${p.email}\n`;
   }
+
+  passwd(extra: { user: string; uid: number }, old = ""): string { return passwdFile(extra.user, this.cast, old); }
 }
 
 const WD = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
@@ -166,12 +169,14 @@ export function refreshWorld(st: StateStore, sid: string, a: Activity, cast: Per
     st.restore(sid, { ...f, value: { content } });
   };
   const auth = a.authLog(now);
-  put("/etc/passwd", a.passwd(who));
+  const had = (st.get(sid, "file", "/etc/passwd")?.value as { content?: string } | null | undefined)?.content;
+  put("/etc/passwd", a.passwd(who, had));
   put("/var/log/auth.log", auth.current);
   put("/var/log/auth.log.1", auth.rotated);
   for (const p of cast) {
     st.lock(sid, { kind: "dir", key: `/home/${p.user}`, value: {} });
     put(`/home/${p.user}/.bash_history`, a.history(p.user, now));
+    put(`/home/${p.user}/.ssh/authorized_keys`, a.authorizedKey(p));
     put(`/var/mail/${p.user}`, mbox([...a.mail(p.user, now), ...resets.filter((m) => m.to === p.email)]));
   }
   // `last` and `who` are command output, not files: kept under a kind no listing shows.

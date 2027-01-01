@@ -30,8 +30,8 @@ export const FULL = "No space left on device";
 const MAX_FACTS = capFrom(process.env.ANTEX_MAX_FACTS_PER_SESSION, 5_000);
 const MAX_BYTES = capFrom(process.env.ANTEX_MAX_BYTES_PER_SESSION, 8 * 1_048_576);
 const factBytes = (f: { key: string; value: unknown }) => {
-  const c = (f.value as { content?: unknown } | null)?.content;
-  return f.key.length + (typeof c === "string" ? c.length : 64);
+  const v = f.value as { content?: unknown; b64?: unknown } | null;
+  return f.key.length + (typeof v?.content === "string" ? v.content.length : 64) + (typeof v?.b64 === "string" ? v.b64.length : 0);
 };
 
 export class StateStore {

@@ -6,13 +6,14 @@
 import type { Socket } from "node:net";
 import { createHash, createHmac } from "node:crypto";
 import { normaliseIp } from "../edge/classifier.ts";
-import { base, sealedSecret, type DeepCtx, type Mode } from "./deep.ts";
+import { base, mtimeFor, sealedSecret, type DeepCtx, type Mode } from "./deep.ts";
 import { W, WEAK_PASSWORDS, filetime } from "./wire.ts";
 import { challengeMessage, findNtlm, newChallenge, parseAuthenticate, spnegoInit, spnegoResp, verifyNtlmv2, type Identity } from "./ntlm.ts";
 import { handPayload } from "./engineClient.ts";
 
 const S = { OK: 0, MORE: 0xc0000016, LOGON_FAILURE: 0xc000006d, ACCESS_DENIED: 0xc0000022, BAD_NETWORK_NAME: 0xc00000cc, NOT_FOUND: 0xc0000034, NO_MORE_FILES: 0x80000006, END_OF_FILE: 0xc0000011, NOT_SUPPORTED: 0xc00000bb, INVALID_PARAMETER: 0xc000000d, FILE_CLOSED: 0xc0000128, USER_SESSION_DELETED: 0xc0000203, FS_DRIVER_REQUIRED: 0xc000019c, OBJECT_NAME_COLLISION: 0xc0000035 } as const;
-type FsEntry = { name: string; type: "file" | "dir"; size: number };
+import { facts } from "./facts.ts";
+import { bodyOf, sendable, type FileBody, type FsEntry, type FsReply } from "./files.ts";
 type Share = { name: string; type: number; remark: string; path?: string; admin?: boolean };
 export const SHARES: Share[] = [
   { name: "ADMIN$", type: 0x80000000, remark: "Remote Admin", admin: true },
@@ -23,7 +24,7 @@ export const SHARES: Share[] = [
   { name: "ops", type: 0, remark: "Runbooks and scripts", path: "/opt/runbooks" },
   { name: "public", type: 0, remark: "", path: "/srv/ftp" },
 ];
-type Open = { id: bigint; kind: "pipe" | "file" | "dir"; path: string; size: number; content?: Buffer; write?: Buffer[]; listed?: boolean; rpcOut: Buffer[] };
+type Open = { id: bigint; kind: "pipe" | "file" | "dir"; path: string; size: number; mtime?: number; content?: Buffer; write?: Buffer[]; listed?: boolean; rpcOut: Buffer[] };
 
 // ---------- DCE/RPC (srvsvc) ----------
 const NDR = Buffer.from("045d888aeb1cc9119fe808002b10486002000000", "hex");
@@ -68,9 +69,9 @@ const rpc = (req: Buffer, shares: Share[]) => (req[2] === 11 ? rpcBindAck(req) :
 
 // ---------- file information ----------
 const attrs = (dir: boolean) => (dir ? 0x10 : 0x80);
-const times = (path: string) => filetime(Date.UTC(2026, 10, 27, 2, 14) - (createHash("sha256").update(path).digest().readUInt32BE(0) % (45 * 86_400)) * 1000);
+const times = (path: string, mtime?: number) => filetime((mtime ?? mtimeFor(path)) * 1000);
 function dirEntry(cls: number, idx: number, e: FsEntry, path: string): Buffer | null {
-  const name = Buffer.from(e.name, "utf16le"), t = times(path), dir = e.type === "dir", size = BigInt(dir ? 0 : e.size);
+  const name = Buffer.from(e.name, "utf16le"), t = times(path, e.mtime), dir = e.type === "dir", size = BigInt(dir ? 0 : e.size);
   const common = (w: W) => w.u32(idx).u64(t).u64(t).u64(t).u64(t).u64(size).u64((size + 4095n) & ~4095n).u32(attrs(dir)).u32(name.length);
   const fid = BigInt("0x" + createHash("md5").update(path).digest("hex").slice(0, 12));
   switch (cls) {
@@ -99,11 +100,13 @@ export function smbDecoy(ctx: DeepCtx, mode: Mode): (sock: Socket) => void {
     const client = normaliseIp(sock.remoteAddress);
     const b = base(ctx, "smb", client);
     b.touched();
-    const hostShort = ((ctx.node().hostname ?? "FS-01").split(".")[0] || "FS-01").toUpperCase().slice(0, 15);
-    const dnsDomain = (ctx.node().hostname ?? "fs-01.corp.local").split(".").slice(1).join(".") || "corp.local";
-    const id: Identity = { netbiosDomain: dnsDomain.split(".")[0].toUpperCase().slice(0, 15), netbiosHost: hostShort, dnsDomain, dnsHost: `${hostShort.toLowerCase()}.${dnsDomain}` };
+    let hostShort = ((ctx.node().hostname ?? "FS-01").split(".")[0] || "FS-01").toUpperCase().slice(0, 15);
+    let dnsDomain = (ctx.node().hostname ?? "fs-01.corp.local").split(".").slice(1).join(".") || "corp.local";
+    const identity = (): Identity => ({ netbiosDomain: dnsDomain.split(".")[0].toUpperCase().slice(0, 15), netbiosHost: hostShort, dnsDomain, dnsHost: `${hostShort.toLowerCase()}.${dnsDomain}` });
+    let id = identity(), boot = Date.now() - 41 * 86_400_000;
     const serverGuid = createHash("md5").update(`smb:${ctx.node().id}`).digest();
-    let buf = Buffer.alloc(0), busy = Promise.resolve();
+    // The name and start time of the host every other service on this node shows.
+    let buf = Buffer.alloc(0), busy = facts(ctx).then((f) => { boot = f.boot + 31_000; if (!ctx.node().hostname && f.hostname.includes(".")) { hostShort = f.short.toUpperCase().slice(0, 15); dnsDomain = f.hostname.split(".").slice(1).join("."); id = identity(); } });
     let challenge = newChallenge(), sessionId = 0n, sessionKey: Buffer | null = null, user = "", authed = false, nullSession = false, raw = false;
     const trees = new Map<number, Share>();
     const opens = new Map<bigint, Open>();
@@ -123,17 +126,18 @@ export function smbDecoy(ctx: DeepCtx, mode: Mode): (sock: Socket) => void {
     const signed = (req: Buffer) => !!sessionKey && (req.readUInt32LE(16) & 0x08) !== 0;
     const negotiateBody = (dialect: number) => {
       const sec = spnegoInit(), now = filetime();
-      return new W().u16(65).u16(0x01).u16(dialect).u16(0).buf(serverGuid).u32(dialect === 0x02ff ? 0 : 0x07).u32(8_388_608).u32(8_388_608).u32(8_388_608).u64(now).u64(now - 36_000_000_000n * 24n * 41n).u16(128).u16(sec.length).u32(0).buf(sec).out();
+      return new W().u16(65).u16(0x01).u16(dialect).u16(0).buf(serverGuid).u32(dialect === 0x02ff ? 0 : 0x07).u32(8_388_608).u32(8_388_608).u32(8_388_608).u64(now).u64(filetime(boot)).u16(128).u16(sec.length).u32(0).buf(sec).out();
     };
-    const list = (path: string) => ctx.call<{ entries?: FsEntry[]; error?: string }>("fs.list", client, { path, user: "svc_backup" });
+    const list = (path: string) => ctx.call<FsReply>("fs.list", client, { path, user: "svc_backup" });
     const stat = async (path: string): Promise<FsEntry | null> => {
       const r = await list(path);
       if (!r || r.error) return null;
+      if (r.self) return { ...r.self, size: r.self.type === "dir" ? 0 : r.self.size };
       const leaf = path.split("/").pop()!;
       const only = r.entries?.length === 1 ? r.entries[0] : null;
       return only && only.type === "file" && only.name === leaf ? only : { name: leaf, type: "dir", size: 0 };
     };
-    const fileBasic = (o: Open) => { const t = times(o.path); return new W().u64(t).u64(t).u64(t).u64(t).u32(attrs(o.kind === "dir")).u32(0).out(); };
+    const fileBasic = (o: Open) => { const t = times(o.path, o.mtime); return new W().u64(t).u64(t).u64(t).u64(t).u32(attrs(o.kind === "dir")).u32(0).out(); };
     const fileStandard = (o: Open) => new W().u64(BigInt((o.size + 4095) & ~4095)).u64(BigInt(o.size)).u32(1).u8(0).u8(o.kind === "dir" ? 1 : 0).u16(0).out();
 
     const onSmb1 = (msg: Buffer) => {
@@ -223,18 +227,18 @@ export function smbDecoy(ctx: DeepCtx, mode: Mode): (sock: Socket) => void {
           b.emit({ event: "decoy_command", command: `open ${share.name}/${name}`.slice(0, 200) });
           if (!e && !creates) return error(req, S.NOT_FOUND);
           if (e && disp === 2) return error(req, S.OBJECT_NAME_COLLISION);
-          if (creates && (!e || e.type === "file")) { o = { id: nextFile++, kind: "file", path, size: 0, write: [], rpcOut: [] }; b.emit({ event: "decoy_exploit", technique: "smb_upload", command: `${share.name}/${name}` }); }
-          else o = { id: nextFile++, kind: e!.type === "dir" ? "dir" : "file", path, size: e!.size, rpcOut: [] };
+          if (creates && (!e || e.type === "file")) { o = { id: nextFile++, kind: "file", path, size: 0, mtime: Math.floor(Date.now() / 1000), write: [], rpcOut: [] }; b.emit({ event: "decoy_exploit", technique: "smb_upload", command: `${share.name}/${name}` }); }
+          else o = { id: nextFile++, kind: e!.type === "dir" ? "dir" : "file", path, size: e!.size, mtime: e!.mtime, rpcOut: [] };
         }
         opens.set(o.id, o); lastFile = o.id;
-        const t = times(o.path);
+        const t = times(o.path, o.mtime);
         return reply(req, S.OK, new W().u16(89).u8(0).u8(0).u32(o.write ? 2 : 1).u64(t).u64(t).u64(t).u64(t).u64(BigInt((o.size + 4095) & ~4095)).u64(BigInt(o.size)).u32(o.kind === "pipe" ? 0x80 : attrs(o.kind === "dir")).u32(0).u64(o.id).u64(o.id).u32(0).u32(0).out(), { sign });
       }
       const o = opens.get(fid());
       if (cmd === 6) {
         if (o?.write) {
           const up = Buffer.concat(o.write);
-          await ctx.call("fs.write", client, { path: o.path, content: up.toString("utf8").slice(0, 65_536), user: "svc_backup" });
+          await ctx.call("fs.write", client, { path: o.path, ...sendable(up), user: "svc_backup" });
           await handPayload(ctx.call, client, o.path, "smb", up);
         }
         opens.delete(fid());
@@ -260,8 +264,7 @@ export function smbDecoy(ctx: DeepCtx, mode: Mode): (sock: Socket) => void {
         else {
           if (o.kind === "dir") return error(req, S.INVALID_PARAMETER);
           if (!o.content) {
-            const r = await ctx.call<{ content?: string }>("fs.read", client, { path: o.path, user: "svc_backup" });
-            o.content = Buffer.from(r?.content ?? "", "utf8"); o.size = o.content.length;
+            o.content = bodyOf(await ctx.call<FileBody>("fs.read", client, { path: o.path, user: "svc_backup" })) ?? Buffer.alloc(0); o.size = o.content.length;
             b.used(`smb read ${o.path}`);
             b.emit({ event: "decoy_command", command: `read ${o.path}`.slice(0, 200) });
           }
@@ -298,13 +301,13 @@ export function smbDecoy(ctx: DeepCtx, mode: Mode): (sock: Socket) => void {
         const type = body[2], cls = body[3];
         let data: Buffer | null = null;
         if (type === 1) {
-          if (!o.content && o.kind === "file" && !o.write) { const r = await ctx.call<{ content?: string }>("fs.read", client, { path: o.path, user: "svc_backup" }); o.content = Buffer.from(r?.content ?? "", "utf8"); o.size = o.content.length; }
+          if (!o.content && o.kind === "file" && !o.write) { o.content = bodyOf(await ctx.call<FileBody>("fs.read", client, { path: o.path, user: "svc_backup" })) ?? Buffer.alloc(0); o.size = o.content.length; }
           const nm = Buffer.from("\\" + o.path.split("/").pop(), "utf16le");
           if (cls === 4) data = fileBasic(o);
           else if (cls === 5) data = fileStandard(o);
           else if (cls === 6) data = new W().u64(BigInt("0x" + createHash("md5").update(o.path).digest("hex").slice(0, 12))).out();
           else if (cls === 7) data = new W().u32(0).out();
-          else if (cls === 34) { const t = times(o.path); data = new W().u64(t).u64(t).u64(t).u64(t).u64(BigInt((o.size + 4095) & ~4095)).u64(BigInt(o.size)).u32(attrs(o.kind === "dir")).u32(0).out(); }
+          else if (cls === 34) { const t = times(o.path, o.mtime); data = new W().u64(t).u64(t).u64(t).u64(t).u64(BigInt((o.size + 4095) & ~4095)).u64(BigInt(o.size)).u32(attrs(o.kind === "dir")).u32(0).out(); }
           else if (cls === 35) data = new W().u32(attrs(o.kind === "dir")).u32(0).out();
           else if (cls === 18) data = Buffer.concat([fileBasic(o), fileStandard(o), new W().u64(1).u32(0).u32(0x1201bf).u64(0).u32(0).u32(0).u32(nm.length).buf(nm).out()]);
           else if (cls === 22 && o.kind === "file") { const n = Buffer.from("::$DATA", "utf16le"); data = new W().u32(0).u32(n.length).u64(BigInt(o.size)).u64(BigInt((o.size + 4095) & ~4095)).buf(n).out(); }

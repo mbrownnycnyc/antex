@@ -32,6 +32,7 @@ function world() {
     }
     if (op === "fs.read") return files[path] !== undefined ? { content: files[path] } : { error: "No such file or directory" };
     if (op === "fs.write") { writes.push({ path, content: String(a.content) }); return { ok: true }; }
+    if (op === "greet") return { text: `Welcome to Ubuntu 22.04.4 LTS (GNU/Linux 5.15.0-119-generic x86_64)\n\n${files["/etc/motd"]}\n`, home: `/home/${String(a.user)}`, hostname: "ledger-01.lab.example.com" };
     if (op === "shell") {
       const cmd = String(a.cmd);
       if (cmd === "cat /etc/motd") return { stdout: files["/etc/motd"], stderr: "", exit_code: 0 };
@@ -132,7 +133,7 @@ test("ssh deceive: SFTP lists, downloads and uploads through the world; structur
   const data = await new Promise<Buffer>((res, rej) => sftp.readFile("/srv/ftp/backups/db-backup-2026-11-26.sql", (e, d) => (e ? rej(e) : res(d))));
   assert.equal(data.toString(), DUMP);
   await new Promise<void>((res, rej) => sftp.writeFile("/tmp/x.sh", "echo hi\n", (e) => (e ? rej(e) : res())));
-  assert.deepEqual(w.writes, [{ path: "/tmp/x.sh", content: "echo hi\n" }]);
+  assert.deepEqual(w.writes, [{ path: "/tmp/x.sh", content: "" }, { path: "/tmp/x.sh", content: "echo hi\n" }], "opened first, so a refusal shows at once");
   await assert.rejects(new Promise<void>((res, rej) => sftp.mkdir("/srv/ftp/new", (e) => (e ? rej(e) : res()))), /Permission denied/);
   assert.ok(w.events.some((e) => e.event === "decoy_command" && String(e.command).startsWith("sftp get /srv/ftp/backups/")));
   c.end();
