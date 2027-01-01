@@ -6,6 +6,7 @@
 // attacker shows what it is after (motive). Credentials in generated text become honeytokens.
 import { BoundedMap, capFrom } from "./bounded.ts";
 const SESSION_CAP = capFrom(process.env.ANTEX_MAX_SESSIONS, 20_000); // per-session maps, bounded (bounded.ts)
+import { absent, containerWorld, escapes, type Box } from "./container.ts";
 import { defaults, redis, type Conn, type KvReply } from "./redisworld.ts";
 export type { KvReply } from "./redisworld.ts";
 import { runSql, sqlVersions, type Dialect, type SqlResult } from "./sqlworld.ts";
@@ -24,6 +25,7 @@ import type { Template } from "./schema.ts";
 import { Activity, refreshWorld, type Mail } from "./activity.ts";
 import { auditExec, auditFile } from "./audit.ts";
 import type { Person } from "./people.ts";
+import { absPath, disk, linkCount } from "./hostcmds.ts";
 import { runLate, runLocal } from "./shellcmds.ts";
 import { runLine, splitCommandList, unfinished } from "./shellline.ts";
 import { account, commandsOf, osOf, type Os } from "./host.ts";
@@ -32,7 +34,8 @@ import type { HandOff, Sandbox } from "./sandbox.ts";
 
 export type NodeLlm = { enabled: boolean; max_calls_per_attacker_hour: number; tokens_per_hour: number; usd_per_day: number; usd_per_1k_tokens: number };
 export type NodeSpec = { id: string; hostname?: string; persona?: string; mutation: "fixed" | "dynamic"; llm: NodeLlm; ip?: string; services?: Service[]; host_keys?: string[] };
-export type ShellQuery = { cmd: string; user?: string; cwd?: string; session?: string; tty?: boolean; login?: { ip: string; port: number; at: number }; container?: string };
+const parentOf = (p: string): string => p.slice(0, p.lastIndexOf("/")) || "/";
+export type ShellQuery = { cmd: string; user?: string; cwd?: string; session?: string; tty?: boolean; login?: { ip: string; port: number; at: number }; container?: string; box?: Box; stdin?: string };
 export type SessionCtx = { client: string; state: string; fp: string };
 export type SessionEvent = { event: string; client: string; fp: string; state: string; path: string; [k: string]: unknown };
 export type SessionDeps = {
@@ -53,7 +56,7 @@ export type SessionDeps = {
   sandbox?: Sandbox;
   mails?: (sid: string) => Mail[];
 };
-export type FsEntry = { name: string; type: "file" | "dir"; size: number; mode: number; owner: string; group: string; uid: number; gid: number; mtime: number };
+export type FsEntry = { name: string; type: "file" | "dir"; size: number; mode: number; owner: string; group: string; uid: number; gid: number; mtime: number; link?: string; nlink?: number };
 
 const USER_RE = /^[a-z_][a-z0-9_-]{0,31}$/;
 const HOUR = 3_600_000;
@@ -263,7 +266,7 @@ export class SessionEngine {
 
   private facts(node: NodeSpec, sid: string, who: Identity, persona: Persona) {
     const w = this.world(node, sid, who, persona), now = this.now(), v = sqlVersions(w.os), load = (w.read("/proc/loadavg") ?? "0.08 0.03 0.01").split(" ").slice(0, 3).map(Number), m = w.machine.mem(now);
-    return { os: w.os.pretty, os_id: w.os.id, os_version: w.os.version, codename: w.os.codename, kernel: w.os.kernel, build: w.os.build, ip: w.net.ip, mac: w.net.mac, cpus: w.machine.cpus, mem_kb: m.total, mem_available_kb: m.available, boot: w.machine.boot(now), now, load, postgres_version: v.pg, mysql_version: v.mysql };
+    return { os: w.os.pretty, os_id: w.os.id, os_version: w.os.version, codename: w.os.codename, kernel: w.os.kernel, build: w.os.build, ip: w.net.ip, mac: w.net.mac, cpus: w.machine.cpus, mem_kb: m.total, mem_available_kb: m.available, boot: w.machine.boot(now), now, load, disk: disk(w), postgres_version: v.pg, mysql_version: v.mysql };
   }
 
   // Variables and history of one terminal (`session`); a single exec starts empty, as on a real host.
@@ -281,14 +284,18 @@ export class SessionEngine {
     if (q.tty && cmd.trim() && term.history.length < 500) term.history.push(cmd.trim());
     const at = (cwd: string): Identity => ({ ...who, cwd });
     const world = (cwd: string, tty: boolean, vars: Record<string, string>): World => {
-      const o: WorldOpts = { vars, tty, pty: q.tty === true, login: q.login, container: q.container, history: [] };
-      const w = this.world(node, sid, at(cwd), persona, o);
+      const o: WorldOpts = { vars, tty, pty: q.tty === true, login: q.login, container: q.container, pid1: q.box?.cmd ? { cmd: q.box.cmd, start: q.box.started ?? this.now() - 400 } : undefined, history: [] };
+      const own = this.world(node, sid, at(cwd), persona, o), w = q.box && q.container ? containerWorld(this.world(node, sid, at(cwd), persona, { ...o, container: undefined, login: undefined }), own, q.box) : own;
       return { ...w, history: [...(w.read(`${account(who.user, this.d.cast).home}/.bash_history`) ?? "").split("\n").filter(Boolean), ...term.history] };
     };
     const r = await runLine(cmd, {
+      missing: (one) => { const none = q.box && q.container ? absent(one, q.box) : null; return none ? (/^(alpine|busybox)/.test(q.box!.image) ? `/bin/sh: ${none}: not found\n` : `/bin/sh: 1: ${none}: not found\n`) : null; },
+      kv: (args) => this.kv(node, ctx, { args }),
       vars: term.vars, world, sleep: this.d.sleep,
       piped: (s, code) => this.ev(node, ctx, "shell", "system_audit", { ...auditExec(s, who, code) }),
       run: async (one, cwd, tty, vars) => {
+        const host = q.box && q.container ? escapes(one, q.box) : null;
+        if (host !== null) { const e = await this.shell(node, ctx, { cmd: host, user: "root", cwd: "/" }); return { stdout: e.stdout, stderr: e.stderr, exit_code: e.exit_code }; }
         const me = at(cwd);
         await this.observe(node, ctx, sid, me, persona, one);
         const t0 = this.now();
@@ -299,7 +306,7 @@ export class SessionEngine {
         this.ev(node, ctx, "shell", "system_audit", { ...auditExec(one, me, e.out.exit_code) });
         return { stdout: e.out.stdout, stderr: e.out.stderr, exit_code: e.out.exit_code };
       },
-    }, who.cwd, q.tty === true);
+    }, who.cwd, q.tty === true, 0, q.stdin);
     // An interactive bash signs its messages "-bash", one started for a single command "bash".
     return { ...r, stderr: q.tty ? r.stderr.replace(/^bash: /gm, "-bash: ") : r.stderr, hostname: q.container ?? who.host };
   }
@@ -337,7 +344,7 @@ export class SessionEngine {
     await this.observe(node, ctx, sid, who, persona, path);
     this.ev(node, ctx, "fs", "decoy_fs", { op: "list", fs_path: path });
     const w = this.world(node, sid, who, persona);
-    const entry = (name: string, at: string): FsEntry | null => { const m = w.meta(at); return m && { name, type: w.isDir(at) ? "dir" : "file", size: m.size, mode: m.mode, owner: m.user, group: m.group, uid: w.ids(m.user)?.uid ?? 0, gid: w.ids(m.group)?.gid ?? 4, mtime: Math.floor(m.mtime / 1_000) }; };
+    const entry = (name: string, at: string): FsEntry | null => { const m = w.meta(at); return m && { name, type: w.isDir(at) ? "dir" : "file", size: m.size, nlink: linkCount(w, at, m), mode: m.mode, owner: m.user, group: m.group, uid: w.ids(m.user)?.uid ?? 0, gid: w.ids(m.group)?.gid ?? 4, mtime: Math.floor(m.mtime / 1_000), ...(m.type === "link" && m.link ? { link: m.link } : {}) }; };
     const self = entry(path.split("/").pop() || "/", path);
     if (!self) return { error: "not found" };
     if (self.type === "file") return { entries: [self], self };
@@ -381,8 +388,18 @@ export class SessionEngine {
     const w = this.world(node, sid, who, persona), path = normPath(q.path), dir = w.isDir(path);
     this.ev(node, ctx, "fs", "decoy_fs", { op: q.action, fs_path: path });
     const bad = q.action === "mkdir" ? w.mkdir(path) : q.action === "rmdir" ? (w.meta(path) && !dir ? "Not a directory" : w.remove(path)) : q.action === "remove" ? (dir ? "Is a directory" : w.remove(path))
-      : q.action === "rename" && q.to ? (!w.meta(path) ? "No such file or directory" : dir || w.denied(path) ? "Permission denied" : w.write(normPath(q.to), w.read(path) ?? "") ?? w.remove(path)) : "Operation not permitted";
+      : q.action === "rename" && q.to ? (!w.meta(path) ? "No such file or directory" : dir || w.denied(path) ? "Permission denied" : this.move(w, path, normPath(q.to)))
+      : q.action === "chmod" && /^[0-7]{1,4}$/.test(q.to ?? "") ? w.chmod(path, parseInt(q.to!, 8))
+      : q.action === "symlink" && q.to ? (w.meta(path) ? "File exists" : w.write(path, w.meta(absPath(q.to, parentOf(path))) && !w.denied(absPath(q.to, parentOf(path))) ? w.bytes(absPath(q.to, parentOf(path))) ?? "" : "") ?? w.link(path, q.to)) : "Operation not permitted";
     return bad === null ? { ok: true } : { ok: false, error: bad };
+  }
+
+  // A moved file keeps its bytes and its mode.
+  private move(w: World, from: string, to: string): string | null {
+    const mode = w.meta(from)!.mode, e = w.write(to, w.bytes(from) ?? "");
+    if (e) return e;
+    w.chmod(to, mode);
+    return w.remove(from);
   }
 
   // The exact bytes of an upload, for the operator's sandbox (sandbox.ts). fs.write keeps the text the
@@ -392,7 +409,7 @@ export class SessionEngine {
     return { ok: true };
   }
 
-  async kv(node: NodeSpec, ctx: SessionCtx, q: { args: string[]; conn?: Partial<Conn> }): Promise<KvReply> {
+  async kv(node: NodeSpec, ctx: SessionCtx, q: { args: string[]; conn?: Partial<Conn> & { queue?: boolean } }): Promise<KvReply> {
     const args = (q.args ?? []).map((a) => String(a).slice(0, 65_536)).slice(0, 1_024);
     const [cmd0 = "", ...a] = args;
     const cmd = cmd0.toUpperCase();
@@ -409,7 +426,7 @@ export class SessionEngine {
       version, kernel: w.os.kernel, now, start, memTotal: w.machine.mem(now).total, client: ctx.client, host: w.net.ip, pid: w.ports().find((p) => p.port === 6379)?.pid ?? 871, port: node.services?.find((s) => s.kind === "redis")?.port ?? 6379, conn,
       runId: createHash("sha1").update(`${this.d.secret}|${who.host}|redis|${start}`).digest("hex"),
       keys: () => st.list(sid, "kv").filter((f) => f.value !== null).map((f) => f.key), get: (key) => st.get(sid, "kv", key)?.value, put: (key, value) => void st.restore(sid, { kind: "kv", key, value, source: "engine", at: now }),
-      conf: own.conf, scripts: own.scripts, isDir: (p) => w.isDir(p), canWrite: (p) => w.isDir(p) && !w.denied(p, "w"), write: (p, data) => w.write(p, data), mtime: (p) => w.meta(p)?.mtime ?? null,
+      conf: own.conf, scripts: own.scripts, queue: k?.queue === true, isDir: (p) => w.isDir(p), canWrite: (p) => w.isDir(p) && !w.denied(p, "w"), write: (p, data) => w.write(p, data), mtime: (p) => w.meta(p)?.mtime ?? null,
     }, args);
     if (r.ms) await this.d.sleep(r.ms);
     if (r.exploit) this.ev(node, ctx, "redis", "decoy_exploit", { technique: `redis_${cmd.toLowerCase()}`, command: [cmd, ...a].join(" ").slice(0, 200) });

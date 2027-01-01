@@ -10,10 +10,19 @@ import { engineClient } from "../../src/decoys/engineClient.ts";
 import type { DeepCtx } from "../../src/decoys/deep.ts";
 import { HoneyRegistry } from "../../src/edge/classifier.ts";
 import type { DecoyNode } from "../../src/shared/policy.ts";
+import { loadSsh2, sshServer } from "../../src/decoys/sshd.ts";
+import { nodeHostKeyPem, nodeHostKeys } from "../../src/decoys/hostkey.ts";
 import { buildDecoy } from "../../src/decoys/services.ts";
 
 export const SECRET = "lab-secret-0123456789abcdef", TOKEN = "lab-edge-token-0123456789";
 export type Lab = { engineUrl: string; ports: Record<string, number>; events: Record<string, unknown>[]; states: Map<string, string>; honey: HoneyRegistry; close(): Promise<void> };
+
+// As fleet.ts starts it, with the banner the engine gives.
+async function ssh(ctx: DeepCtx, node: string, engage: boolean): Promise<TcpServer> {
+  const ssh2 = await loadSsh2(), keys = await nodeHostKeys(SECRET, node), banner = (await ctx.call<{ ssh: string }>("banner", "0.0.0.0"))?.ssh ?? "SSH-2.0-OpenSSH_8.9p1 Ubuntu-3ubuntu0.10";
+  if (!ssh2) throw new Error("ssh2 is missing");
+  return sshServer(ctx, ssh2, { hostKeyPem: nodeHostKeyPem(SECRET, node), hostKeys: keys.pems, banner, engage, failDelayMs: 50 });
+}
 
 export async function startLab(kinds: string[], o: { engage?: boolean } = {}): Promise<Lab> {
   const root = (p: string) => fileURLToPath(new URL(`../../../${p}`, import.meta.url));
@@ -44,7 +53,7 @@ export async function startLab(kinds: string[], o: { engage?: boolean } = {}): P
   const servers: (TcpServer | HttpServer)[] = [];
   const ports: Record<string, number> = {};
   for (const k of kinds) {
-    const s = await buildDecoy(k, ctx, { engage: o.engage ?? true, secret: SECRET });
+    const s = k === "ssh" ? await ssh(ctx, node.id, o.engage ?? true) : await buildDecoy(k, ctx, { engage: o.engage ?? true, secret: SECRET });
     servers.push(s);
     await new Promise<void>((r) => s.listen(0, "127.0.0.1", () => r()));
     ports[k] = (s.address() as { port: number }).port;

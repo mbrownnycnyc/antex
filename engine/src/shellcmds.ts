@@ -12,7 +12,7 @@ export { worldOf, type World };
 // `ms`: how long the real command would take, when that is longer than an instant.
 export type ShellOut = { stdout: string; stderr: string; exit_code: number; ms?: number };
 
-const MAX = 262_144;
+const MAX = 1_310_720; // above the largest file a decoy has (1 MiB)
 const TEXT = /^(cat|less|more|head|tail|grep|egrep|fgrep|wc|sort|uniq|cut|tac|rev|nl|strings|column|md5sum|sha1sum|sha256sum|sha512sum|base64|xxd|hexdump|od|zcat|gunzip|gzip|tr|sed|awk)$/;
 const ok = (stdout: string, code = 0): ShellOut => ({ stdout: stdout.slice(0, MAX), stderr: "", exit_code: code });
 
@@ -161,7 +161,7 @@ export function runLocal(line: string, w: World, input?: string): ShellOut | nul
   if (!ws?.length) return null;
   if (ws[0].text === "sudo") {
     const plain = line.replace(/^\s*sudo\s+(-[nSEH]+\s+)*(-u\s*\S+\s+)?/, ""), name = plain.split(/\s+/)[0] ?? "";
-    if (w.who.uid === 0 || sudoAllowed(name)) return runLocal(plain, w.as("root"), input) ?? runLate(plain, w.as("root"));
+    if (!/^-/.test(name) && name && (w.who.uid === 0 || sudoAllowed(name))) return runLocal(plain, w.as("root"), input) ?? runLate(plain, w.as("root"));
     return sudoDenied(ws.slice(1).map((x) => x.text), w);
   }
   const tool = ws[0].text.replace(/^\/(?:usr\/)?s?bin\/(?=[\w.-]+$)/, ""), args = ws.slice(1).flatMap((x) => expand(x, w));
@@ -169,7 +169,9 @@ export function runLocal(line: string, w: World, input?: string): ShellOut | nul
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
     if ((tool === "head" || tool === "tail") && a === "-n") flags.push("-n" + (args[++i] ?? "").replace(/^-/, ""));
-    else if (tool === "cut" && /^-[dfc]$/.test(a)) flags.push(a + (args[++i] ?? ""));
+    else if (tool === "cut" && /^--(delimiter|fields|characters|bytes)=/.test(a)) flags.push({ d: "-d", f: "-f", c: "-c", b: "-b" }[a[2]] + a.slice(a.indexOf("=") + 1));
+    else if (tool === "od" && /^-[tANj]$/.test(a)) flags.push(a + (args[++i] ?? ""));
+    else if (tool === "cut" && /^-[dfcb]$/.test(a)) flags.push(a + (args[++i] ?? ""));
     else if ((tool === "head" || tool === "tail") && a === "-c") flags.push("-c" + (args[++i] ?? ""));
     else if (tool === "tr" || tool === "sed" || tool === "awk") rest.push(a);
     else if (tool === "grep" && /^-[ABCm]$/.test(a)) flags.push(a + (args[++i] ?? ""));
@@ -222,7 +224,7 @@ export function runLocal(line: string, w: World, input?: string): ShellOut | nul
     case "arch": return ok("x86_64\n");
     case "env": case "printenv": {
       const ssh: Record<string, string> = w.login ? { SSH_CONNECTION: `${w.login.ip} ${w.login.port} ${w.net.ip} 22`, SSH_CLIENT: `${w.login.ip} ${w.login.port} 22`, ...(w.pty ? { SSH_TTY: "/dev/pts/4" } : {}) } : {};
-      const e: Record<string, string> = { SHELL: "/bin/bash", PWD: w.who.cwd, LOGNAME: w.who.user, HOME: homeOf(w), LANG: "C.UTF-8", TERM: "xterm-256color", USER: w.who.user, SHLVL: "1", PATH: PATHS, ...ssh, ...Object.fromEntries(Object.entries(w.vars).filter(([k]) => (w.vars["%exp"] ?? "").includes(` ${k} `))), _: "/usr/bin/env" };
+      const e: Record<string, string> = w.container ? { HOSTNAME: w.who.host, SHLVL: "1", HOME: "/root", PATH: "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", PWD: w.who.cwd, ...Object.fromEntries(Object.entries(w.vars).filter(([k]) => (w.vars["%exp"] ?? "").includes(` ${k} `))) } : { SHELL: "/bin/bash", PWD: w.who.cwd, LOGNAME: w.who.user, HOME: homeOf(w), LANG: "C.UTF-8", ...(w.pty ? { TERM: "xterm-256color" } : {}), USER: w.who.user, SHLVL: "1", PATH: PATHS, ...ssh, ...Object.fromEntries(Object.entries(w.vars).filter(([k]) => (w.vars["%exp"] ?? "").includes(` ${k} `))), _: "/usr/bin/env" };
       if (tool === "printenv" && rest.length) return ok(rest.filter((k) => e[k]).map((k) => e[k] + "\n").join(""), rest.every((k) => e[k]) ? 0 : 1);
       return rest.length ? null : ok(Object.entries(e).map(([k, v]) => `${k}=${v}\n`).join(""));
     }
@@ -280,15 +282,23 @@ export function runLocal(line: string, w: World, input?: string): ShellOut | nul
     case "strings": return done(join(inputs.flatMap((i) => i.text.match(/[\x20-\x7e]{4,}/g) ?? [])));
     case "column": { const r = all().map((l) => l.trim().split(/\s+/)), wide = r.reduce<number[]>((m, x) => { x.forEach((c, i) => { m[i] = Math.max(m[i] ?? 0, c.length); }); return m; }, []); return done(has("t") ? join(r.map((x) => x.map((c, i) => (i === x.length - 1 ? c : c.padEnd(wide[i]))).join("  "))) : join(all())); }
     case "md5sum": case "sha1sum": case "sha256sum": case "sha512sum": return done(inputs.map((i) => `${createHash(tool.replace("sum", "")).update(Buffer.from(i.text, raw8(i))).digest("hex")}  ${i.name || "-"}\n`).join(""));
-    case "base64": { const raw = inputs.map((i) => i.text).join(""); if (has("d") || flags.includes("--decode")) return done(Buffer.from(raw, "base64").toString("utf8")); const b = Buffer.from(raw, inputs[0] ? raw8(inputs[0]) : "utf8").toString("base64"); return done(flags.includes("-w0") || (has("w") && rest[0] === "0") ? b : (b.match(/.{1,76}/g) ?? []).map((l) => l + "\n").join("")); }
+    case "base64": { const raw = inputs.map((i) => i.text).join(""); if (has("d") || flags.includes("--decode")) { const b = Buffer.from(raw, "base64"), t = b.toString("utf8"); return done(Buffer.from(t, "utf8").equals(b) && !t.includes("\0") ? t : b.toString("latin1")); } const b = Buffer.from(raw, inputs[0] ? raw8(inputs[0]) : "utf8").toString("base64"); return done(flags.includes("-w0") || (has("w") && rest[0] === "0") ? b : (b.match(/.{1,76}/g) ?? []).map((l) => l + "\n").join("")); }
     case "xxd": case "hexdump": case "od": {
       const b = Buffer.from(inputs.map((i) => i.text).join(""), inputs[0] ? raw8(inputs[0]) : "utf8").subarray(0, 65_536);
       if (tool === "xxd" && has("p")) return done((b.toString("hex").match(/.{1,60}/g) ?? []).map((l) => l + "\n").join(""));
+      if (tool === "od" && flags.length) { // -c characters, -x words, -t x1/x1z/c, -A n/x/d without or with other offsets
+        const all = flags.join(" "), chars = /-\w*c|-t ?c/.test(all), one = /-t ?x1|-tx1/.test(all), base = /-A ?n|-An/.test(all) ? 0 : /-A ?x|-Ax/.test(all) ? 16 : /-A ?d|-Ad/.test(all) ? 10 : 8, head = (n: number) => (base ? n.toString(base).padStart(base === 16 ? 6 : 7, "0") : "");
+        const esc: Record<number, string> = { 0: "\\0", 7: "\\a", 8: "\\b", 9: "\\t", 10: "\\n", 11: "\\v", 12: "\\f", 13: "\\r" };
+        let t = "";
+        for (let i = 0; i < b.length; i += 16) { const r = [...b.subarray(i, i + 16)]; t += head(i) + (chars ? r.map((x) => (esc[x] ?? (x >= 32 && x < 127 ? String.fromCharCode(x) : x.toString(8).padStart(3, "0"))).padStart(4)).join("") : one ? r.map((x) => " " + x.toString(16).padStart(2, "0")).join("") : Array.from({ length: Math.ceil(r.length / 2) }, (_x, k) => " " + ((r[2 * k + 1] ?? 0) * 256 + r[2 * k]).toString(/x/.test(all) ? 16 : 8).padStart(/x/.test(all) ? 4 : 6, "0")).join("")) + "\n"; }
+        return done(t + (base ? head(b.length) + "\n" : ""));
+      }
       let o = "";
       for (let i = 0; i < b.length; i += 16) { const r = b.subarray(i, i + 16), h = [...r].map((x) => x.toString(16).padStart(2, "0")), t = [...r].map((x) => (x >= 32 && x < 127 ? String.fromCharCode(x) : ".")).join(""); o += tool === "xxd" ? `${i.toString(16).padStart(8, "0")}: ${(h.join("").match(/.{1,4}/g) ?? []).join(" ").padEnd(39)}  ${t}\n` : tool === "hexdump" && has("C") ? `${i.toString(16).padStart(8, "0")}  ${h.slice(0, 8).join(" ").padEnd(23)}  ${h.slice(8).join(" ").padEnd(23)}  |${t}|\n` : `${i.toString(tool === "od" ? 8 : 16).padStart(7, "0")} ${Array.from({ length: Math.ceil(r.length / 2) }, (_x, k) => ((r[2 * k + 1] ?? 0) * 256 + r[2 * k]).toString(tool === "od" ? 8 : 16).padStart(tool === "od" ? 6 : 4, "0")).join(" ")}\n`; }
       return done(o + (tool === "xxd" ? "" : `${b.length.toString(tool === "od" ? 8 : 16).padStart(tool === "hexdump" && has("C") ? 8 : 7, "0")}\n`));
     }
     case "zcat": case "gunzip": case "gzip": {
+      if (has("t") || has("l")) { let o = has("l") ? "         compressed        uncompressed  ratio uncompressed_name\n" : ""; for (const i of inputs) try { const raw = Buffer.from(i.text, "latin1"), n = gunzipSync(raw, { maxOutputLength: 4_194_304 }).length; if (has("l")) o += `${String(raw.length).padStart(19)} ${String(n).padStart(19)} ${((1 - (raw.length - 18) / Math.max(1, n)) * 100).toFixed(1).padStart(5)}% ${i.name.replace(/\.gz$/, "")}\n`; } catch { stderr += `\ngzip: ${i.name || "stdin"}: not in gzip format\n`; code = 1; } return done(o); }
       if (tool === "gzip" && !has("d")) return input !== undefined && !rest.length ? done(gzipSync(input).toString("latin1")) : has("c") ? done(gzipSync(Buffer.from(inputs[0]?.text ?? "", "latin1")).toString("latin1")) : pack(rest, w, true);
       if (tool !== "zcat" && !has("c") && rest.length) return pack(rest, w, false);
       let o = "";
@@ -305,7 +315,7 @@ export function runLocal(line: string, w: World, input?: string): ShellOut | nul
       return done(inputs.map((i, k) => (inputs.length > 1 ? `${k ? "\n" : ""}==> ${i.name || "standard input"} <==\n` : "") + join(tool === "head" ? linesOf(i.text).slice(0, n) : n ? linesOf(i.text).slice(-n) : [])).join(""));
     }
     case "wc": {
-      const row = (t: string, name: string) => { const v = [t.split("\n").length - 1, t.split(/\s+/).filter(Boolean).length, Buffer.byteLength(t)]; const pick = [has("l"), has("w"), has("c")]; const use = pick.some(Boolean) ? v.filter((_x, i) => pick[i]) : v; return `${use.length === 1 ? use[0] : use.map((x) => String(x).padStart(7)).join(" ")}${name ? " " + name : ""}\n`; };
+      const row = (t: string, name: string) => { const v = [t.split("\n").length - 1, t.split(/\s+/).filter(Boolean).length, /[\0-\x06]/.test(t) && !/[\u0100-\uffff]/.test(t) ? t.length : Buffer.byteLength(t)]; /* binary text holds one byte a character */ const pick = [has("l"), has("w"), has("c")]; const use = pick.some(Boolean) ? v.filter((_x, i) => pick[i]) : v; return `${use.length === 1 ? use[0] : use.map((x) => String(x).padStart(7)).join(" ")}${name ? " " + name : ""}\n`; };
       return done(inputs.map((i) => row(i.text, i.name)).join("") + (inputs.length > 1 ? row(inputs.map((i) => i.text).join(""), "total") : ""));
     }
     case "grep": case "egrep": case "fgrep": {
@@ -344,9 +354,11 @@ export function runLocal(line: string, w: World, input?: string): ShellOut | nul
     }
     case "cut": {
       const f = flags.map((x) => /^-f([\d,-]+)$/.exec(x)?.[1]).find(Boolean), d = flags.map((x) => /^-d(.)/.exec(x)?.[1]).find(Boolean) ?? "\t";
-      if (!f) return null;
-      const want = (n: number) => f.split(",").some((r) => { const [a, b] = r.split("-"); return r.includes("-") ? n >= Number(a || 1) && n <= Number(b || Infinity) : n === Number(a); });
-      return done(join(all().map((l) => (l.includes(d) ? l.split(d).filter((_x, i) => want(i + 1)).join(d) : l))));
+      const c = flags.map((x) => /^-[cb]([\d,-]+)$/.exec(x)?.[1]).find(Boolean), not = flags.includes("--complement");
+      if (!f && !c) return { stdout: "", stderr: "cut: you must specify a list of bytes, characters, or fields\nTry 'cut --help' for more information.\n", exit_code: 1 };
+      const want = (n: number) => (f ?? c)!.split(",").some((r) => { const [a, b] = r.split("-"); return r.includes("-") ? n >= Number(a || 1) && n <= Number(b || Infinity) : n === Number(a); }) !== not;
+      if (c) return done(join(all().map((l) => [...l].filter((_x, i) => want(i + 1)).join(""))));
+      return done(join(all().filter((l) => !has("s") || l.includes(d)).map((l) => (l.includes(d) ? l.split(d).filter((_x, i) => want(i + 1)).join(d) : l))));
     }
   }
   return null;

@@ -7,6 +7,7 @@
 //     Desktop Users), the answer that tells an attacker the password works and steers them to SMB, where
 //     the same credentials open the shares. No desktop is ever served.
 // TLS uses a per-node self-signed certificate (CN = host), derived like the SSH host key so it is stable.
+import { facts } from "./facts.ts";
 import type { Socket } from "node:net";
 import { TLSSocket } from "node:tls";
 import { createHash, createHmac, createPrivateKey, createPublicKey } from "node:crypto";
@@ -84,11 +85,14 @@ function derElement(b: Buffer): Buffer | null {
 // like: what a real server was seen to answer (edge/stream/profile.ts)
 export type RdpLike = { names?: Identity; flags?: number; refusal?: Buffer; cn?: string };
 export function rdpDecoy(ctx: DeepCtx, mode: Mode, secret: string, like: RdpLike = {}): (sock: Socket) => void {
+  // A node without a configured name answers with the one the engine gives this host.
+  let known = "ts-01.corp.local";
+  if (mode.engage && !ctx.node().hostname) void facts(ctx).then((f) => { known = f.hostname; }).catch(() => undefined);
   return (sock) => {
     const client = normaliseIp(sock.remoteAddress);
     const b = base(ctx, "rdp", client);
     b.touched();
-    const fqdn = ctx.node().hostname ?? "ts-01.corp.local";
+    const fqdn = ctx.node().hostname ?? known;
     const hostShort = (fqdn.split(".")[0] || "TS-01").toUpperCase().slice(0, 15);
     const dnsDomain = fqdn.split(".").slice(1).join(".") || "corp.local";
     const id: Identity = like.names ?? { netbiosDomain: dnsDomain.split(".")[0].toUpperCase().slice(0, 15), netbiosHost: hostShort, dnsDomain, dnsHost: fqdn };

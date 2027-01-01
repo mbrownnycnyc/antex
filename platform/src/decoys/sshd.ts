@@ -10,6 +10,8 @@ import type { Server as TcpServer } from "node:net";
 import { normaliseIp } from "../edge/classifier.ts";
 import { bodyOf, lsLine, modeOf, sendable, type FileBody, type FsEntry, type FsReply } from "./files.ts";
 import { base, mtimeFor, sealedSecret, type DeepCtx } from "./deep.ts";
+import { facts } from "./facts.ts";
+import { likeOpenSsh, sftpReply } from "./sshwire.ts";
 import { weakLogin } from "./wire.ts";
 import { handPayload } from "./engineClient.ts";
 
@@ -53,6 +55,7 @@ export function sshServer(ctx: DeepCtx, ssh2: Ssh2, o: { hostKeyPem: string; hos
     const client = normaliseIp(info.ip);
     const b = base(ctx, "ssh", client);
     b.touched();
+    likeOpenSsh(conn, o.banner, methods);
     let user = "", tries = 0, at = 0;
     conn.on("authentication", ((a: AuthCtx) => {
       user = /^[a-z_][a-z0-9_.-]{0,31}$/.test(a.username) ? a.username : "";
@@ -84,10 +87,11 @@ export function sshServer(ctx: DeepCtx, ssh2: Ssh2, o: { hostKeyPem: string; hos
         session.on("exec", (async (accept: () => SshStream, _reject: unknown, x: { command: string }) => {
           const stream = accept();
           const cmd = String(x.command);
+          const fed = READS.test(cmd) ? inputOf(stream) : null;
           b.emit({ event: "decoy_command", command: cmd.slice(0, 200) });
           if (/^\s*scp\s+[^|;&]*$/.test(cmd)) return void await scp(ctx, client, user, cmd, stream);
-          const r = await ctx.call<ShellOut>("shell", client, { cmd, user, tty: pty, login: t.login });
-          if (r?.stdout) stream.write(pty ? crlf(r.stdout) : r.stdout);
+          const r = await ctx.call<ShellOut>("shell", client, { cmd, user, tty: pty, login: t.login, ...(fed && !pty ? { stdin: (await fed).toString("base64") } : {}) });
+          if (r?.stdout) stream.write(pty ? crlf(r.stdout) : bytesOf(r.stdout));
           if (r?.stderr) { if (pty) stream.write(crlf(r.stderr.replace(/^-bash: /gm, "bash: "))); else stream.stderr.write(r.stderr); }
           stream.exit(r?.exit_code ?? 0);
           stream.end();
@@ -101,6 +105,15 @@ export function sshServer(ctx: DeepCtx, ssh2: Ssh2, o: { hostKeyPem: string; hos
 
 type SshStream = { write(s: string | Buffer): void; end(): void; exit(code: number): void; stderr: { write(s: string): void }; on(ev: string, fn: (d: Buffer) => void): void };
 const crlf = (s: string) => s.replace(/\r?\n/g, "\r\n");
+
+// Output that is not text arrives as latin1 (gzip, cat of a binary): one character, one byte.
+const bytesOf = (s: string): string | Buffer => ((s.includes("\0") || s.startsWith("\x1f\x8b")) && !/[^\0-\xff]/.test(s) ? Buffer.from(s, "latin1") : s);
+// Commands that wait for what the client pipes in (`ssh host 'cat > f' < f`, `ssh host bash < script`). All others
+// start at once: a client at a terminal never closes its side.
+const READS = /(?:^|[;&|({]\s*)(?:sudo\s+)?(?:cat\s*(?:-\s*)?(?:$|[>|;&)])|tee\b|(?:\/bin\/)?(?:ba|da)?sh\s*(?:-s\b[^;|]*)?$|base64\s+(?:-d|--decode|-D)\s*(?:$|[>|;&)])|(?:md5sum|sha\d+sum|wc(?:\s+-\w)?|gunzip|gzip|zcat|sort|uniq|xxd|crontab\s+-|python3?(?:\s+-)?|perl|read\s+\w+|while\s+read\b[^;]*|dd\s+of=\S+|xargs\b[^;|]*)\s*(?:$|[>|;&)])|tar\s+-?[a-z]*x[a-z]*(?:\s*$|\s+-(?:\s|$|C)))/;
+function inputOf(stream: SshStream): Promise<Buffer> {
+  return new Promise((res) => { const parts: Buffer[] = []; let n = 0; const end = () => res(Buffer.concat(parts)); stream.on("data", (d) => { if (n < 1_048_576) parts.push(d); n += d.length; }); stream.on("end", end); stream.on("close", end); });
+}
 
 type Login = { ip: string; port: number; at: number };
 type Terminal = { session: string; login: Login };
@@ -253,7 +266,7 @@ export const sftpJoin = (cwd: string, p: string) => {
 };
 const attrsFor = (path: string, e: FsEntry): Attrs => {
   const t = e.mtime ?? mtimeFor(path);
-  return { mode: (e.type === "dir" ? 0o40000 : 0o100000) | modeOf(e), uid: e.uid ?? 1002, gid: e.gid ?? 1002, size: e.size, atime: t, mtime: t };
+  return { mode: (e.link ? 0o120000 : e.type === "dir" ? 0o40000 : 0o100000) | modeOf(e), uid: e.uid ?? 1002, gid: e.gid ?? 1002, size: e.size, atime: t, mtime: t };
 };
 function sftpSession(ctx: DeepCtx, ssh2: Ssh2, client: string, user: string, sftp: SftpStream, b: ReturnType<typeof base>): void {
   const { STATUS_CODE: S, OPEN_MODE: M } = ssh2.utils.sftp;
@@ -281,8 +294,8 @@ function sftpSession(ctx: DeepCtx, ssh2: Ssh2, client: string, user: string, sft
 
   sftp.on("REALPATH", (async (id: number, p: string) => { if (!asked) { asked = true; home = (await ctx.call<{ home: string }>("greet", client, { user }))?.home ?? home; } const a = abs(p); sftp.name(id, [{ filename: a, longname: a, attrs: attrsFor(a, { name: a, type: "dir", size: 4096 }) }]); }) as never);
   const doStat = async (id: number, p: string) => { const a = abs(p); const e = await stat(a); if (!e) return sftp.status(id, S.NO_SUCH_FILE, "No such file"); sftp.attrs(id, attrsFor(a, e)); };
-  sftp.on("STAT", doStat as never);
   sftp.on("LSTAT", doStat as never);
+  sftp.on("STAT", (async (id: number, p: string) => { let a = abs(p), e = await stat(a); for (let i = 0; e?.link && i < 8; i++) { a = sftpJoin(a.replace(/\/[^/]*$/, "") || "/", e.link); e = await stat(a); } if (!e) return sftp.status(id, S.NO_SUCH_FILE, "No such file"); sftp.attrs(id, attrsFor(a, e)); }) as never);
   sftp.on("FSTAT", ((id: number, h: Buffer) => { const x = get(h); if (!x) return sftp.status(id, S.FAILURE); sftp.attrs(id, attrsFor(x.path, { ...(x.self ?? { name: "", type: x.dir ? "dir" : "file", mtime: Math.floor(Date.now() / 1000) }), size: x.content?.length ?? x.write?.reduce((n, c) => n + c.length, 0) ?? 4096 })); }) as never);
   sftp.on("OPENDIR", (async (id: number, p: string) => {
     const a = abs(p); cmd("ls", a);
@@ -318,7 +331,7 @@ function sftpSession(ctx: DeepCtx, ssh2: Ssh2, client: string, user: string, sft
     const x = get(h);
     if (!x?.content) return sftp.status(id, S.FAILURE);
     if (offset >= x.content.length) return sftp.status(id, S.EOF);
-    sftp.data(id, x.content.subarray(offset, offset + Math.min(length, 32_768)));
+    sftp.data(id, x.content.subarray(offset, offset + Math.min(length, 261_120)));
   }) as never);
   sftp.on("WRITE", ((id: number, h: Buffer, offset: number, data: Buffer) => {
     const x = get(h);
@@ -339,9 +352,31 @@ function sftpSession(ctx: DeepCtx, ssh2: Ssh2, client: string, user: string, sft
     }
     sftp.status(id, x ? S.OK : S.FAILURE);
   }) as never);
-  // Uploads set times and modes afterwards; accept that quietly.
-  sftp.on("SETSTAT", ((id: number) => sftp.status(id, S.OK)) as never);
-  sftp.on("FSETSTAT", ((id: number) => sftp.status(id, S.OK)) as never);
+  const change = async (id: number, action: string, path: string, to?: string) => { const r = await ctx.call<{ ok: boolean; error?: string }>("fs.change", client, { action, path, ...(to === undefined ? {} : { to }), user }); if (r?.ok) sftp.status(id, S.OK); else fail(id, r?.error ?? "Permission denied"); };
+  // Uploads set times and modes afterwards: a mode counts, a time is accepted.
+  const attrs = async (id: number, path: string, a?: { mode?: number }) => {
+    if (!(await stat(path))) return sftp.status(id, S.NO_SUCH_FILE, "No such file");
+    if (typeof a?.mode !== "number") return sftp.status(id, S.OK);
+    return change(id, "chmod", path, (a.mode & 0o7777).toString(8));
+  };
+  sftp.on("SETSTAT", ((id: number, p: string, a?: { mode?: number }) => attrs(id, abs(String(p)), a)) as never);
+  sftp.on("FSETSTAT", ((id: number, h: Buffer, a?: { mode?: number }) => { const x = get(h); return x ? attrs(id, x.path, a) : sftp.status(id, S.FAILURE, "Failure"); }) as never);
+  sftp.on("SYMLINK", ((id: number, link: string, target: string) => { cmd("symlink", abs(link)); return change(id, "symlink", abs(link), String(target).slice(0, 300)); }) as never);
+  sftp.on("READLINK", (async (id: number, p: string) => { const e = await stat(abs(String(p))); if (!e) return sftp.status(id, S.NO_SUCH_FILE, "No such file"); if (!e.link) return sftp.status(id, S.FAILURE, "Failure"); sftp.name(id, [{ filename: e.link, longname: e.link, attrs: attrsFor(e.link, { name: e.link, type: "file", size: 0 }) }]); }) as never);
+  sftp.on("EXTENDED", (async (id: number, name: string, raw?: Buffer) => {
+    const strings: string[] = [];
+    for (let p = 0; raw && p + 4 <= raw.length;) { const n = raw.readUInt32BE(p); if (p + 4 + n > raw.length) break; strings.push(raw.toString("utf8", p + 4, p + 4 + n)); p += 4 + n; }
+    const space = async () => { const { disk: d } = await facts(ctx), files = Math.round(d.total / 16 / 1_024) * 1_024, free = Math.floor(files * 0.91); return sftpReply(sftp, id, [4_096, 4_096, Math.floor(d.total / 4), Math.floor((d.total - d.used) / 4), Math.floor(d.avail / 4), files, free, free, 0xfc01, 0, 255]); };
+    if (name === "posix-rename@openssh.com" && strings[1]) { cmd("rename", abs(strings[0])); return change(id, "rename", abs(strings[0]), abs(strings[1])); }
+    if (name === "limits@openssh.com" && sftpReply(sftp, id, [262_144, 261_120, 261_120, 1_019])) return;
+    if (name === "statvfs@openssh.com") { if (!(await stat(abs(strings[0] ?? "")))) return sftp.status(id, S.NO_SUCH_FILE, "No such file"); if (await space()) return; }
+    if (name === "fstatvfs@openssh.com" && await space()) return;
+    if (name === "fsync@openssh.com") return sftp.status(id, S.OK);
+    if (name === "lsetstat@openssh.com") return attrs(id, abs(strings[0] ?? "")); // the mode of a link cannot be set
+    if (name === "hardlink@openssh.com") return sftp.status(id, S.PERMISSION_DENIED, "Permission denied");
+    if (name === "expand-path@openssh.com" || name === "home-directory") { const g = (await ctx.call<{ home: string }>("greet", client, { user }))?.home ?? home, a = name === "home-directory" ? g : abs((strings[0] ?? "").replace(/^~(?=\/|$)/, g)); return sftp.name(id, [{ filename: a, longname: a, attrs: attrsFor(a, { name: a, type: "dir", size: 4096 }) }]); }
+    sftp.status(id, S.OP_UNSUPPORTED, "Operation unsupported");
+  }) as never);
   // Allowed where the account may write, and kept in this client's world only.
   for (const op of ["REMOVE", "RMDIR", "MKDIR", "RENAME"]) sftp.on(op, (async (id: number, p: string, to?: unknown) => {
     const path = abs(String(p));
@@ -350,5 +385,4 @@ function sftpSession(ctx: DeepCtx, ssh2: Ssh2, client: string, user: string, sft
     if (r?.ok) return sftp.status(id, S.OK);
     fail(id, r?.error ?? "Permission denied");
   }) as never);
-  for (const op of ["READLINK", "SYMLINK", "EXTENDED"]) sftp.on(op, ((id: number) => sftp.status(id, S.OP_UNSUPPORTED)) as never);
 }

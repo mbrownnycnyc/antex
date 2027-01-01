@@ -195,14 +195,16 @@ test("ftp deceive: vsftpd command set, active mode only to the client, MDTM, RES
   t.send("FEAT\r\n"); assert.match(await t.wait(/211 End\r\n$/), /REST STREAM\r\n SIZE\r\n TVFS/);
   t.send("XYZZY\r\n"); assert.equal(await t.wait(/\r\n$/), "500 Unknown command.\r\n");
   t.send("PORT 10,1,2,3,40,1\r\n"); assert.equal(await t.wait(/\r\n$/), "500 Illegal PORT command.\r\n", "never connects anywhere but the client itself");
-  t.send("MDTM /srv/ftp/backups/db-backup-2026-11-26.sql\r\n"); assert.match(await t.wait(/\r\n$/), /^213 2026\d{10}\r\n$/);
+  t.send("PWD\r\n"); assert.equal(await t.wait(/\r\n$/), '257 "/" is the current directory\r\n', "an anonymous login is locked into its root");
+  t.send("RETR ../../etc/motd\r\n"); assert.equal(await t.wait(/\r\n$/), "550 Failed to open file.\r\n");
+  t.send("MDTM /backups/db-backup-2026-11-26.sql\r\n"); assert.match(await t.wait(/\r\n$/), /^213 2026\d{10}\r\n$/);
   // Active mode to the client's own listener.
   const got: string[] = [];
   const sink = createTcp((s: Socket) => { s.setEncoding("utf8"); let d = ""; s.on("data", (x: string) => { d += x; }); s.on("end", () => got.push(d)); });
   const sp = await listen(sink);
   t.send(`EPRT |1|127.0.0.1|${sp}|\r\n`); assert.equal(await t.wait(/\r\n$/), "200 EPRT command successful. Consider using EPSV.\r\n");
   t.send("REST 3\r\n"); assert.equal(await t.wait(/\r\n$/), "350 Restart position accepted (3).\r\n");
-  t.send("RETR /srv/ftp/backups/db-backup-2026-11-26.sql\r\n");
+  t.send("RETR /backups/db-backup-2026-11-26.sql\r\n");
   assert.match(await t.wait(/226 Transfer complete\.\r\n$/), /^150 Opening BINARY mode data connection/);
   await new Promise((r) => setTimeout(r, 50));
   assert.equal(got[0], DUMP.slice(3), "REST offset honoured, all chunks delivered");

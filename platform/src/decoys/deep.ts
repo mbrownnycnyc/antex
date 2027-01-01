@@ -134,7 +134,11 @@ export function redisDecoy(ctx: DeepCtx, mode: Mode): (sock: Socket) => void {
           }
           if (c === "SUBSCRIBE" || c === "PSUBSCRIBE") return void sock.write(args.slice(1).map((x, i) => element([c.toLowerCase(), x, i + 1])).join(""));
           if (c === "MONITOR" || c === "RESET") return void sock.write(c === "RESET" ? "+RESET\r\n" : "+OK\r\n");
-          if (queue) { if (queue.length < 200) queue.push(args); return void sock.write("+QUEUED\r\n"); }
+          if (queue) {
+            const r = await ctx.call<KvReply>("kv", client, { args: args.map((x) => Buffer.from(x, "latin1").toString("utf8")), conn: { ...conn, queue: true } });
+            if (r?.type === "error") bad = true; else if (queue.length < 200) queue.push(args);
+            return void sock.write(r?.type === "error" ? encodeResp(r) : "+QUEUED\r\n");
+          }
           const reply = await one(args);
           if (!sock.destroyed) sock.write(reply, "utf8");
         });
@@ -165,7 +169,8 @@ export function ftpDecoy(ctx: DeepCtx, mode: Mode & { failDelayMs?: number; pace
     const b = base(ctx, "ftp", client);
     b.touched();
     let user = "", authed = false, cwd = "/srv/ftp", fails = 0, binary = true, rest = 0;
-    let from = "";
+    let from = "", root = ""; // an anonymous login is locked into /srv/ftp and sees it as "/"
+    const at = (arg: string) => (root + resolveFtp(cwd, arg)).replace(/(.)\/$/, "$1");
     const me = () => (!user || /^(anonymous|ftp)$/i.test(user) ? "ftp" : user); // anonymous works as the account ftp
     let pasv: TcpServer | null = null;
     let dataSock: (() => Promise<Socket>) | null = null;
@@ -193,7 +198,8 @@ export function ftpDecoy(ctx: DeepCtx, mode: Mode & { failDelayMs?: number; pace
     };
     const list = async (path: string, long: boolean, all: boolean, s: Socket) => {
       const r = await ctx.call<FsReply>("fs.list", client, { path, user: me() });
-      const rows = (r?.entries ?? []).filter((e) => r?.entries?.length === 1 || all || !e.name.startsWith(".")).map((e) => long ? lsLine(e, e.mtime ?? mtimeFor(`${path}/${e.name}`), false) : e.name);
+      const dir = r?.self?.type !== "file" && !(r?.entries?.length === 1 && r.entries[0].type === "file" && r.entries[0].name === path.split("/").pop()), dots = all && long && dir && r?.self ? [".", ".."].map((name) => ({ ...r.self!, name })) : [];
+      const rows = [...dots, ...(r?.entries ?? [])].filter((e) => r?.entries?.length === 1 || all || !e.name.startsWith(".")).map((e) => long ? lsLine(e, e.mtime ?? mtimeFor(`${path}/${e.name}`), false) : e.name);
       await paced(s, Buffer.from(rows.join("\r\n") + (rows.length ? "\r\n" : ""), "latin1"));
     };
     let buf = "", busy = Promise.resolve();
@@ -230,7 +236,7 @@ export function ftpDecoy(ctx: DeepCtx, mode: Mode & { failDelayMs?: number; pace
               if (++fails >= 3) { sock.end("530 Login incorrect.\r\n"); return; }
               return w("530 Login incorrect.");
             }
-            authed = true; b.used(`ftp login as ${user || "anonymous"}`);
+            authed = true; if (anonymous) { root = "/srv/ftp"; cwd = "/"; } b.used(`ftp login as ${user || "anonymous"}`);
             return w("230 Login successful.");
           }
           if (!authed) return w("530 Please login with USER and PASS.");
@@ -242,10 +248,10 @@ export function ftpDecoy(ctx: DeepCtx, mode: Mode & { failDelayMs?: number; pace
           if (c === "ALLO") return w("202 ALLO command ignored.");
           if (c === "ABOR") return w("225 No transfer to ABOR.");
           if (c === "REST") { rest = Math.max(0, Number(arg) || 0); return w(`350 Restart position accepted (${rest}).`); }
-          if (c === "STAT" && !arg) { sock.write(`211-FTP server status:\r\n     Connected to ${client}\r\n     Logged in as ${user}\r\n     TYPE: ${binary ? "BINARY" : "ASCII"}\r\n     No session bandwidth limit\r\n     Session timeout in seconds is 300\r\n     Control connection is plain text\r\n     Data connections will be plain text\r\n     At session startup, client count was 1\r\n     vsFTPd 3.0.3 - secure, fast, stable\r\n211 End of status\r\n`); return; }
+          if (c === "STAT" && !arg) { sock.write(`211-FTP server status:\r\n     Connected to ${client}\r\n     Logged in as ${me()}\r\n     TYPE: ${binary ? "BINARY" : "ASCII"}\r\n     No session bandwidth limit\r\n     Session timeout in seconds is 300\r\n     Control connection is plain text\r\n     Data connections will be plain text\r\n     At session startup, client count was 1\r\n     vsFTPd 3.0.3 - secure, fast, stable\r\n211 End of status\r\n`); return; }
           if (c === "CWD" || c === "XCWD" || c === "CDUP" || c === "XCUP") {
             const target = c === "CDUP" || c === "XCUP" ? resolveFtp(cwd, "..") : resolveFtp(cwd, arg);
-            const r = await ctx.call<FsReply>("fs.list", client, { path: target, user: me() });
+            const r = await ctx.call<FsReply>("fs.list", client, { path: (root + target).replace(/(.)\/$/, "$1"), user: me() });
             if (r && !r.error && r.self?.type !== "file" && !(r.entries?.length === 1 && r.entries[0].type === "file" && r.entries[0].name === target.split("/").pop())) { cwd = target; return w("250 Directory successfully changed."); }
             return w("550 Failed to change directory.");
           }
@@ -274,16 +280,16 @@ export function ftpDecoy(ctx: DeepCtx, mode: Mode & { failDelayMs?: number; pace
           }
           if (c === "LIST" || c === "NLST") {
             const p = arg.split(" ").filter((x) => !x.startsWith("-")).join(" ");
-            return void await withData((s) => list(resolveFtp(cwd, p), c === "LIST", /^-\w*a/.test(arg), s), "150 Here comes the directory listing.");
+            return void await withData((s) => list(at(p), c === "LIST", /^-\w*a/.test(arg), s), "150 Here comes the directory listing.");
           }
           if (c === "SIZE" || c === "MDTM") {
-            const path = resolveFtp(cwd, arg);
+            const path = at(arg);
             const r = await ctx.call<FsReply>("fs.list", client, { path, user: me() }), e = r?.self ?? (r?.entries?.length === 1 ? r.entries[0] : undefined);
             if (!e || e.type !== "file" || e.name !== path.split("/").pop()) return w(c === "SIZE" ? "550 Could not get file size." : "550 Could not get file modification time.");
             return w(c === "SIZE" ? `213 ${e.size}` : `213 ${mdtm(e.mtime ?? mtimeFor(path))}`);
           }
           if (c === "RETR") {
-            const path = resolveFtp(cwd, arg);
+            const path = at(arg);
             const body = bodyOf(await ctx.call<FileBody>("fs.read", client, { path, user: me() }));
             if (!body) return w("550 Failed to open file.");
             b.used(`ftp RETR ${path}`);
@@ -291,7 +297,7 @@ export function ftpDecoy(ctx: DeepCtx, mode: Mode & { failDelayMs?: number; pace
             return void await withData((s) => paced(s, data), `150 Opening ${binary ? "BINARY" : "ASCII"} mode data connection for ${arg} (${data.length} bytes).`);
           }
           if (c === "STOR" || c === "APPE" || c === "STOU") {
-            const path = resolveFtp(cwd, c === "STOU" ? `${arg || "upload"}.1` : arg);
+            const path = at(c === "STOU" ? `${arg || "upload"}.1` : arg);
             if (!dataSock) return w("425 Use PORT or PASV first.");
             const old = c === "APPE" ? bodyOf(await ctx.call<FileBody>("fs.read", client, { path, user: me() })) ?? Buffer.alloc(0) : Buffer.alloc(0), can = await ctx.call<{ ok: boolean }>("fs.write", client, { path, ...sendable(old), user: me() });
             if (can?.ok === false) { closeData(); return w("553 Could not create file."); }
@@ -304,11 +310,11 @@ export function ftpDecoy(ctx: DeepCtx, mode: Mode & { failDelayMs?: number; pace
             }, c === "STOU" ? `150 FILE: ${path.split("/").pop()}` : "150 Ok to send data.");
           }
           const change = async (action: string, path: string, to?: string) => (await ctx.call<{ ok: boolean }>("fs.change", client, { action, path, to, user: me() }))?.ok === true;
-          if (c === "RNFR") { const path = resolveFtp(cwd, arg), r = await ctx.call<FsReply>("fs.list", client, { path, user: me() }); from = r && !r.error ? path : ""; return w(from ? "350 Ready for RNTO." : "550 RNFR command failed."); }
-          if (c === "RNTO") { if (!from) return w("503 RNFR required first."); const ok = await change("rename", from, resolveFtp(cwd, arg)); from = ""; return w(ok ? "250 Rename successful." : "550 Rename failed."); }
-          if (c === "DELE") return w((await change("remove", resolveFtp(cwd, arg))) ? "250 Delete operation successful." : "550 Delete operation failed.");
-          if (c === "MKD" || c === "XMKD") { const path = resolveFtp(cwd, arg); return w((await change("mkdir", path)) ? `257 "${path}" created` : "550 Create directory operation failed."); }
-          if (c === "RMD" || c === "XRMD") return w((await change("rmdir", resolveFtp(cwd, arg))) ? "250 Remove directory operation successful." : "550 Remove directory operation failed.");
+          if (c === "RNFR") { const path = at(arg), r = await ctx.call<FsReply>("fs.list", client, { path, user: me() }); from = r && !r.error ? path : ""; return w(from ? "350 Ready for RNTO." : "550 RNFR command failed."); }
+          if (c === "RNTO") { if (!from) return w("503 RNFR required first."); const ok = await change("rename", from, at(arg)); from = ""; return w(ok ? "250 Rename successful." : "550 Rename failed."); }
+          if (c === "DELE") return w((await change("remove", at(arg))) ? "250 Delete operation successful." : "550 Delete operation failed.");
+          if (c === "MKD" || c === "XMKD") { return w((await change("mkdir", at(arg))) ? `257 "${resolveFtp(cwd, arg)}" created` : "550 Create directory operation failed."); }
+          if (c === "RMD" || c === "XRMD") return w((await change("rmdir", at(arg))) ? "250 Remove directory operation successful." : "550 Remove directory operation failed.");
           if (c === "SITE") return w(/^help$/i.test(arg) ? "214 CHMOD UMASK HELP" : "500 Unknown SITE command.");
           return w("500 Unknown command.");
         }).catch(() => w("451 Requested action aborted. Local error in processing."));

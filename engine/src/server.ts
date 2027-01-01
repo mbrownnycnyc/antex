@@ -3,6 +3,7 @@
 // RoE 3: `normal` gets nothing from here (404, the edge serves the real app); `suspect` only gets
 // breadcrumb configs; `confirmed` gets tarpit, drip, GraphQL and the shell emulator.
 // RoE 5: mode off | observe | deceive; `off` and `observe` serve no deception.
+import { boxOf } from "./container.ts";
 import { createServer, type IncomingMessage, type ServerResponse, type Server } from "node:http";
 import { timingSafeEqual } from "node:crypto";
 import { Hydrator } from "./hydrate.ts";
@@ -107,6 +108,8 @@ export function validateEngineConfig(c: unknown): string[] {
   return errs.concat(validateCast(x.cast, x.template.domains));
 }
 
+// Piped input: text, or one character per byte when it is not.
+const textOf = (b: Buffer): string => { const t = b.toString("utf8"); return !t.includes("\0") && Buffer.from(t, "utf8").equals(b) ? t : b.toString("latin1"); };
 export function createEngine(initial: EngineConfig, deps: { now?: () => number; sandbox?: Sandbox; llm?: LlmClient; llmFor?: (nodeId: string) => LlmClient | undefined; onEvent?: (e: EngineEvent) => void } = {}): Engine {
   let cfg = initial;
   const errs = validateEngineConfig(cfg);
@@ -179,7 +182,7 @@ export function createEngine(initial: EngineConfig, deps: { now?: () => number; 
       const s = (k: string) => String(q[k] ?? "");
       switch (q.op) {
         case "banner": return json(res, 200, sessions.banner(node, ctx));
-        case "shell": return json(res, 200, await sessions.shell(node, ctx, { cmd: s("cmd"), user: s("user") || undefined, cwd: s("cwd") || undefined, session: s("session") || undefined, tty: q.tty === true, login: loginOf(q.login), container: /^[a-z0-9][a-z0-9_.-]{0,62}$/i.test(s("container")) ? s("container") : undefined }));
+        case "shell": return json(res, 200, await sessions.shell(node, ctx, { cmd: s("cmd"), user: s("user") || undefined, cwd: s("cwd") || undefined, session: s("session") || undefined, tty: q.tty === true, stdin: typeof q.stdin === "string" ? textOf(Buffer.from(q.stdin, "base64")) : undefined, login: loginOf(q.login), container: /^[a-z0-9][a-z0-9_.-]{0,62}$/i.test(s("container")) ? s("container") : undefined, box: boxOf(q.box) }));
         case "fs.list": return json(res, 200, await sessions.fsList(node, ctx, { path: s("path"), user: s("user") || undefined }));
         case "fs.read": return json(res, 200, await sessions.fsRead(node, ctx, { path: s("path"), user: s("user") || undefined }));
         case "fs.change": return json(res, 200, await sessions.fsChange(node, ctx, { action: s("action"), path: s("path"), to: s("to") || undefined, user: s("user") || undefined }));

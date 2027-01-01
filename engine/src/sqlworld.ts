@@ -240,8 +240,9 @@ async function statement(w: SqlWorld, d: Dialect, raw: string, scope: Scope, spe
   if (/^\(*\s*(select|with)\b/i.test(q) && !(d !== "postgres" ? /^with\b.*\b(insert|update|delete)\b/is : /^with\b.*\b(insert into|update|delete from)\b/is).test(q)) {
     if (/\binto\s+(outfile|dumpfile)\b/i.test(q) && d === "mysql") return { ...(isPriv(w, d) ? { error: "The MySQL server is running with the --secure-file-priv option so it cannot execute this statement", code: "1290" } : { error: `Access denied for user '${w.user}'@'%' (using password: YES)`, code: "1045" }), exploit: "sql_file_write" };
     // The agents' tools (MCP, Elasticsearch) get the whole record, extra fields included.
-    const m = !w.wire && w.noisy && /^select \* from "?(\w+)"?(?: limit (\d+))?(?: offset (\d+))?$/i.exec(flat), t = m && w.tables.find((x) => x.name === m[1].toLowerCase());
+    const m = !w.wire && w.noisy && /^select \* from "?(\w+)"?(?: limit (\d+))?(?: offset (\d+))?$/i.exec(flat), pick = !w.wire && w.noisy && !m && /^select \* from "?(\w+)"? (?:where|order by) /i.exec(flat), from = pick && !/\bjoin\b/i.test(flat) && w.tables.find((x) => x.name === pick[1].toLowerCase()), t = m && w.tables.find((x) => x.name === m[1].toLowerCase());
     if (m && t && w.noisy) { const n = w.count(t.name), at = Number(m[3] ?? 0); const rows = Array.from({ length: Math.max(0, Math.min(Number(m[2] ?? 20), 50, n - at)) }, (_x, i) => w.noisy!(t.name, at + i)); return { columns: Object.keys(t.fields), rows, tag: `SELECT ${rows.length}` }; }
+    if (from && w.noisy) { const r = await select(q); return r.rows ? { ...r, rows: r.rows.map((x) => (Number(x.id) > 0 ? w.noisy!(from.name, Number(x.id) - 1) : x)) } : r; }
     return select(q);
   }
   const verb = lc.split(" ")[0].toUpperCase(), target = /\b(?:table|database|schema|into|from|update|index|user|role|view|function|only)\s+(?:if\s+(?:not\s+)?exists\s+)?["`[]?(?:(?:public|dbo|prod)["`\]]?\.["`[]?)?([\w#]+)/i.exec(q)?.[1] ?? "";

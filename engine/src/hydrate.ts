@@ -85,7 +85,7 @@ export class Hydrator {
       if (seed && name in seed && f.kind !== "id" && f.kind !== "fk") { out[name] = seed[name]; continue; }
       out[name] = this.value(f, r, spec, index, () => (person ??= [r.pick(FIRST), r.pick(LAST)]));
     }
-    if (noise && this.template.noise?.enabled) Object.assign(out, this.noise(r, index));
+    if (noise && this.template.noise?.enabled) Object.assign(out, this.noise(r, index, out));
     return out;
   }
 
@@ -116,12 +116,14 @@ export class Hydrator {
   }
 
   // S7 schema-valid noise: verbose but realistic metadata that inflates every record.
-  private noise(r: Rng, index: number): Rec {
+  private noise(r: Rng, index: number, row: Rec): Rec {
     const n = this.template.noise!;
     const ip = () => `${this.template.decoyIpPrefix}.${r.int(2, 254)}`;
-    const base = Date.parse("2026-01-01T00:00:00Z") + index * 3_600_000;
+    // The trail starts when the row was made.
+    const made = Date.parse(String(row.created_at ?? "")), base = Number.isNaN(made) ? Date.parse("2026-01-01T00:00:00Z") + index * 3_600_417 : made;
+    let at = base + r.int(4, 90);
     const audit = Array.from({ length: n.auditEntries }, (_, i) => ({
-      ts: new Date(base + i * 61_000).toISOString(),
+      ts: new Date(i ? (at += r.int(900, 47_000)) : at).toISOString(),
       actor: `${r.pick(FIRST)}.${r.pick(LAST)}@${r.pick(this.template.domains)}`,
       action: r.pick(["update", "view", "export", "approve", "annotate"]),
       source_ip: ip(),

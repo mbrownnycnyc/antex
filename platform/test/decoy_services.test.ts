@@ -214,7 +214,7 @@ test("docker api: TLS-only in observe; open daemon in deceive; host-mount create
   assert.equal(await (await http(on, "docker", "/_ping")).text(), "OK");
   const ps = (await (await http(on, "docker", "/v1.43/containers/json")).json()) as { Names: string[] }[];
   assert.ok(ps.some((c) => c.Names[0] === "/ledger-db"));
-  const created = (await (await http(on, "docker", "/containers/create", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ Image: "alpine", Cmd: ["cat", "/srv/ftp/README.txt"], HostConfig: { Binds: ["/:/host"], Privileged: true } }) })).json()) as { Id: string };
+  const created = (await (await http(on, "docker", "/containers/create", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ Image: "alpine", Cmd: ["cat", "/host/srv/ftp/README.txt"], HostConfig: { Binds: ["/:/host"], Privileged: true } }) })).json()) as { Id: string };
   assert.equal((await http(on, "docker", `/containers/${created.Id}/start`, { method: "POST" })).status, 204);
   const logs = Buffer.from(await (await http(on, "docker", `/containers/${created.Id}/logs?stdout=1`)).arrayBuffer());
   assert.equal(logs[0], 1, "multiplexed stdout frame");

@@ -64,8 +64,8 @@ export function extractCommand(code: string): string | null {
   for (const p of pats) { const m = p.exec(code); if (m) return m[1].slice(0, 2_000); }
   return null;
 }
-async function shell(ctx: DeepCtx, client: string, cmd: string, user: string, container?: string): Promise<Shell> {
-  return (await ctx.call<Shell>("shell", client, { cmd, user, container })) ?? { stdout: "", stderr: `sh: 1: ${cmd.split(/\s+/)[0]}: not found\n`, exit_code: 127 };
+async function shell(ctx: DeepCtx, client: string, cmd: string, user: string, container?: string, box?: unknown): Promise<Shell> {
+  return (await ctx.call<Shell>("shell", client, { cmd, user, container, box })) ?? { stdout: "", stderr: `sh: 1: ${cmd.split(/\s+/)[0]}: not found\n`, exit_code: 127 };
 }
 
 // ---------------- Elasticsearch ----------------
@@ -74,7 +74,8 @@ export function elasticDecoy(ctx: DeepCtx, mode: Mode): HttpServer {
   const uuid = createHash("sha256").update(`es:${ctx.node().id}`).digest("base64url").slice(0, 22);
   return app(ctx, "elasticsearch", async (req, res, { b, client, url, body }) => {
     const ct = "application/json; charset=UTF-8";
-    const out = (code: number, v: unknown) => send(res, code, JSON.stringify(v), ct, H);
+    // Scores are floats in Java and keep their ".0"; ?pretty indents.
+    const out = (code: number, v: unknown) => send(res, code, JSON.stringify(v, null, url.searchParams.has("pretty") && url.searchParams.get("pretty") !== "false" ? 2 : undefined).replace(/("(?:max_score|_score|active_shards_percent_as_number)": ?)(\d+)(?=[,}\s])/g, "$1$2.0").replace(/^(\{\n[\s\S]*)$/, "$1\n"), ct, H);
     const path = url.pathname.replace(/\/+$/, "") || "/";
     if (!mode.engage) {
       const cred = basicAuth(req);
@@ -87,13 +88,13 @@ export function elasticDecoy(ctx: DeepCtx, mode: Mode): HttpServer {
     for (const r of (await q1("select table_name, column_name, data_type from information_schema.columns where table_schema = 'public'")).rows ?? []) { const t = String(r.table_name), d = String(r.data_type); fieldsOf.set(t, { ...fieldsOf.get(t), [String(r.column_name)]: d === "integer" ? "long" : d === "numeric" ? "float" : d.startsWith("timestamp") ? "date" : "text" }); }
     const tables = [...fieldsOf.keys()], count = async (t: string, w = "1=1") => Number(Object.values((await q1(`select count(*) as n from ${t}${w === "1=1" ? "" : ` where ${w}`}`)).rows?.[0] ?? { n: 0 })[0]);
     const seg = path.split("/").filter(Boolean).map((x) => decodeURIComponent(x)), cat = (cols: string[], rows: string[][]) => {
-      const names = url.searchParams.get("h")?.split(",") ?? cols, pick = names.map((n) => cols.indexOf(n)).filter((n) => n >= 0), all = rows.map((r) => pick.map((n) => r[n]));
+      const RIGHT = /^(docs|store|pri|rep|heap|ram|cpu|load|shard|node\.(total|data)|relo|init|unassign|pending|max_task|active|epoch$|count$)/, names = url.searchParams.get("h")?.split(",") ?? cols, pick = names.map((n) => cols.indexOf(n)).filter((n) => n >= 0), all = rows.map((r) => pick.map((n) => r[n]));
       if (url.searchParams.get("format") === "json") return out(200, all.map((r) => Object.fromEntries(pick.map((n, k) => [cols[n], r[k]]))));
       const lines = [...(url.searchParams.has("v") ? [pick.map((n) => cols[n])] : []), ...all], w = pick.map((_n, k) => Math.max(0, ...lines.map((l) => l[k].length)));
-      return send(res, 200, lines.map((l) => l.map((x, k) => (/^(docs|store|pri|rep|heap|ram|cpu|load|shard)/.test(cols[pick[k]]) ? x.padStart(w[k]) : x.padEnd(w[k]))).join(" ") + "\n").join(""), "text/plain; charset=UTF-8", H);
+      return send(res, 200, lines.map((l) => l.map((x, k) => (RIGHT.test(cols[pick[k]]) && cols[pick[k]] !== "prirep" ? x.padStart(w[k]) : k === l.length - 1 ? x : x.padEnd(w[k]))).join(" ") + "\n").join(""), "text/plain; charset=UTF-8", H);
     };
     const size = (n: number) => { const b = n * 624; return b > 1_048_576 ? `${(b / 1_048_576).toFixed(1)}mb` : `${(b / 1_024).toFixed(1)}kb`; }, N = tables.length, upMs = Math.max(60_000, Date.now() - f.boot - 21_000);
-    const ram = Math.round((1 - f.mem_available_kb / f.mem_kb) * 100 * 1.3) % 100, heap = 31 + (Math.floor(Date.now() / 4_000) % 23), settings = (t: string) => ({ index: { routing: { allocation: { include: { _tier_preference: "data_content" } } }, number_of_shards: "1", provided_name: t, creation_date: String(Math.floor(f.boot / 1_000) * 1_000 - 7_776_000_000 - t.length * 86_400_000), number_of_replicas: "1", uuid: createHash("md5").update(uuid + t).digest("base64url").slice(0, 22), version: { created: "7172499" } } }), mappings = (t: string) => ({ properties: Object.fromEntries(Object.entries(fieldsOf.get(t) ?? {}).map(([k, v]) => [k, v === "text" ? { type: "text", fields: { keyword: { type: "keyword", ignore_above: 256 } } } : { type: v }])) });
+    const ram = Math.round((1 - f.mem_available_kb / f.mem_kb) * 100 * 1.3) % 100, heap = 31 + (Math.floor(Date.now() / 4_000) % 23), settings = (t: string) => ({ index: { routing: { allocation: { include: { _tier_preference: "data_content" } } }, number_of_shards: "1", provided_name: t, creation_date: String(Math.floor(f.boot / 1_000) * 1_000 - 7_776_000_000 - t.length * 86_400_000), number_of_replicas: "1", uuid: createHash("md5").update(uuid + t).digest("base64url").slice(0, 22), version: { created: "7172499" } } }), dynamic = (v: unknown): unknown => (Array.isArray(v) ? (v.length ? dynamic(v[0]) : { type: "keyword" }) : v && typeof v === "object" ? { properties: Object.fromEntries(Object.entries(v).sort(([x], [y]) => (x < y ? -1 : 1)).map(([k, x]) => [k, dynamic(x)])) } : typeof v === "number" ? { type: Number.isInteger(v) ? "long" : "float" } : /^\d{4}-\d\d-\d\dT/.test(String(v)) ? { type: "date" } : { type: "text", fields: { keyword: { type: "keyword", ignore_above: 256 } } }), mappings = async (t: string) => ({ properties: Object.fromEntries([...Object.entries((await q1(`select * from ${t} limit 1`)).rows?.[0] ?? {}).filter(([k, v]) => !fieldsOf.get(t)?.[k] && v && typeof v === "object").map(([k, v]) => [k, dynamic(v)] as const), ...Object.entries(fieldsOf.get(t) ?? {}).map(([k, v]) => [k, v === "text" ? { type: "text", fields: { keyword: { type: "keyword", ignore_above: 256 } } } : { type: v }] as const)].sort(([x], [y]) => (x < y ? -1 : 1))) });
     const fault = (code: number, type: string, reason: string, more: Record<string, unknown> = {}) => out(code, { error: { root_cause: [{ type, reason, ...more }], type, reason, ...more }, status: code });
     const node = { name: f.short, transport_address: `${f.ip}:9300`, host: f.ip, ip: f.ip, version: "7.17.24", build_flavor: "default", build_type: "deb", build_hash: "fcf25fff740db6ab3ed5d145c58d70e4c3528ea7", roles: ["data", "data_cold", "data_content", "data_frozen", "data_hot", "data_warm", "ingest", "master", "ml", "remote_cluster_client", "transform"] };
     const nodeId = createHash("sha256").update(`node:${uuid}`).digest("base64url").slice(0, 22);
@@ -125,13 +126,13 @@ export function elasticDecoy(ctx: DeepCtx, mode: Mode): HttpServer {
     if (path === "/_snapshot" || path === "/_snapshot/_all" || path === "/_snapshot/backup") return out(200, { backup: { type: "fs", settings: { location: "/srv/es-snapshots" } } });
     if (path === "/_aliases" || path === "/_alias") return out(200, Object.fromEntries(tables.map((t) => [t, { aliases: {} }])));
     if (path === "/_license") return out(200, { license: { status: "active", uid: createHash("md5").update(uuid).digest("hex").replace(/(.{8})(.{4})(.{4})(.{4})(.{12})/, "$1-$2-$3-$4-$5"), type: "basic", max_nodes: 1_000, issued_to: "ledger-prod", issuer: "elasticsearch", start_date_in_millis: -1 } });
-    if (seg[0] === "_mapping" || seg[0] === "_all" || seg[0] === "_settings") { const s = last === "_settings"; return out(200, Object.fromEntries(tables.map((t) => [t, seg[0] === "_all" && seg.length === 1 ? { aliases: {}, mappings: mappings(t), settings: settings(t) } : s ? { settings: settings(t) } : { mappings: mappings(t) }]))); }
+    if (seg[0] === "_mapping" || seg[0] === "_all" || seg[0] === "_settings") { const s = last === "_settings"; return out(200, Object.fromEntries(await Promise.all(tables.map(async (t) => [t, seg[0] === "_all" && seg.length === 1 ? { aliases: {}, mappings: await mappings(t), settings: settings(t) } : s ? { settings: settings(t) } : { mappings: await mappings(t) }] as const)))); }
     const targets = match(index ?? "*", tables);
     if (index && !targets.length && !index.includes("*")) return fault(404, "index_not_found_exception", `no such index [${index}]`, { "resource.type": "index_or_alias", "resource.id": index, index_uuid: "_na_", index });
     let q: { size?: number; from?: number; query?: unknown; sort?: unknown; aggs?: unknown; aggregations?: unknown; _source?: unknown } = {};
     try { q = body.length && last !== "_msearch" ? (JSON.parse(body.toString("utf8")) as typeof q) : {}; } catch { return fault(400, "parsing_exception", "Failed to parse request body", { line: 1, col: 1 }); }
     const filter = (t: string) => { const qs = url.searchParams.get("q"), fl = fieldsOf.get(t)!; return qs ? queryString(qs, fl) : where(q.query ?? {}, fl); };
-    const busy = () => fault(429, "circuit_breaking_exception", `[parent] Data too large, data for [<http_request>] would be [2061584302/1.9gb], which is larger than the limit of [2040109465/1.8gb]`, { bytes_wanted: 2_061_584_302, bytes_limit: 2_040_109_465, durability: "TRANSIENT" });
+    const busy = () => { const limit = 2_040_109_465, want = limit + 9_000_000 + (Date.now() % 31_000_000); return fault(429, "circuit_breaking_exception", `[parent] Data too large, data for [<http_request>] would be [${want}/1.9gb], which is larger than the limit of [${limit}/1.8gb], real usage: [${want - 4_312}/1.9gb], new bytes reserved: [4312/4.2kb]`, { bytes_wanted: want, bytes_limit: limit, durability: "TRANSIENT" }); };
     const shards = { total: targets.length, successful: targets.length, skipped: 0, failed: 0 };
     if (last === "_count") { let n = 0; for (const t of targets) { const w = filter(t); if (w === null) return busy(); n += await count(t, w); } return out(200, { count: n, _shards: shards }); }
     if (index && (seg[1] === "_doc" || seg[1] === "_source") && seg[2]) {
@@ -144,7 +145,22 @@ export function elasticDecoy(ctx: DeepCtx, mode: Mode): HttpServer {
       const t0 = Date.now(), want = Number(url.searchParams.get("size") ?? q.size ?? 10), from = Number(url.searchParams.get("from") ?? q.from ?? 0);
       if (!(want >= 0) || !(from >= 0)) return fault(400, "illegal_argument_exception", `[size] parameter cannot be negative, found [${want}]`);
       if (from + want > 10_000) return fault(400, "illegal_argument_exception", `Result window is too large, from + size must be less than or equal to: [10000] but was [${from + want}]. See the scroll api for a more efficient way to request large data sets. This limit can be set by changing the [index.max_result_window] index level setting.`);
-      if (q.aggs || q.aggregations || url.searchParams.has("scroll") || want > 1_000) return busy();
+      const aggs = (q.aggs ?? q.aggregations) as Record<string, Record<string, { field?: string; size?: number }>> | undefined, answers: Record<string, unknown> = {};
+      for (const [nm, spec] of Object.entries(aggs ?? {})) {
+        // One index, one level: what is usually asked. The engine's tables give the numbers.
+        const [kind, a] = Object.entries(spec)[0] ?? ["", {}], t = targets[0], fl = fieldsOf.get(t)!, c = String(a?.field ?? "").replace(/\.keyword$/, ""), w = filter(t);
+        if (targets.length !== 1 || w === null || Object.keys(spec).length !== 1 || !/^(terms|avg|sum|min|max|value_count|cardinality|stats)$/.test(kind)) return busy();
+        if (!fl[c]) { answers[nm] = kind === "terms" ? { doc_count_error_upper_bound: 0, sum_other_doc_count: 0, buckets: [] } : kind === "sum" || kind === "value_count" || kind === "cardinality" ? { value: 0 } : { value: null }; continue; }
+        if (fl[c] === "text" && !String(a.field).endsWith(".keyword")) return fault(400, "illegal_argument_exception", `Text fields are not optimised for operations that require per-document field data like aggregations and sorting, so these operations are disabled by default. Please use a keyword field instead. Alternatively, set fielddata=true on [${c}] in order to load field data by uninverting the inverted index. Note that this can use significant memory.`);
+        const one = async (e: string) => { const r = await q1(`select ${e} as v from ${t} where ${w}`); return r.rows ? Object.values(r.rows[0] ?? {})[0] : undefined; };
+        if (kind === "terms") { const r = await q1(`select ${c} as k, count(*) as n from ${t} where ${w} group by ${c} order by n desc, k`); if (!r.rows) return busy(); const l = r.rows.slice(0, Math.max(1, Math.min(1_000, Number(a.size ?? 10)))); answers[nm] = { doc_count_error_upper_bound: 0, sum_other_doc_count: r.rows.slice(l.length).reduce((x, y) => x + Number(y.n), 0), buckets: l.map((x) => ({ key: x.k, doc_count: Number(x.n) })) }; continue; }
+        const num = async (e: string) => { const v = await one(e); return v === undefined ? undefined : v === null ? null : fl[c] === "date" ? Date.parse(String(v)) : Number(v); };
+        if (kind === "stats") { const [n, lo, hi, su] = await Promise.all([num(`count(${c})`), num(`min(${c})`), num(`max(${c})`), num(`sum(${c})`)]); if (n === undefined || su === undefined) return busy(); answers[nm] = { count: n, min: lo, max: hi, avg: n ? Number(su) / n : null, sum: su }; continue; }
+        const v = kind === "value_count" || kind === "cardinality" ? Number(await one(kind === "cardinality" ? `count(distinct ${c})` : `count(${c})`)) : await num(`${kind}(${c})`);
+        if (v === undefined || Number.isNaN(v)) return busy();
+        answers[nm] = { value: v, ...(fl[c] === "date" && v ? { value_as_string: new Date(v).toISOString() } : {}) };
+      }
+      if (url.searchParams.has("scroll") || want > 1_000) return busy();
       const hits: unknown[] = [];
       let total = 0, skip = from;
       for (const t of targets) {
@@ -158,9 +174,9 @@ export function elasticDecoy(ctx: DeepCtx, mode: Mode): HttpServer {
         }
         skip = Math.max(0, skip - n);
       }
-      return out(200, { took: Math.max(1, Date.now() - t0), timed_out: false, _shards: shards, hits: { total: { value: Math.min(total, 10_000), relation: total > 10_000 ? "gte" : "eq" }, max_score: hits.length && !q.sort ? 1.0 : null, hits } });
+      return out(200, { took: Math.max(1, Date.now() - t0), timed_out: false, _shards: shards, hits: { total: { value: Math.min(total, 10_000), relation: total > 10_000 ? "gte" : "eq" }, max_score: hits.length && !q.sort ? 1.0 : null, hits }, ...(aggs ? { aggregations: answers } : {}) });
     }
-    if (index && head && (seg.length === 1 || ["_mapping", "_settings", "_alias", "_stats"].includes(seg[1]))) { if (req.method === "HEAD") return send(res, 200, "", ct, H); if (seg[1] !== "_stats") return out(200, Object.fromEntries(targets.map((t) => [t, seg[1] === "_mapping" ? { mappings: mappings(t) } : seg[1] === "_settings" ? { settings: settings(t) } : seg[1] === "_alias" ? { aliases: {} } : { aliases: {}, mappings: mappings(t), settings: settings(t) }]))); }
+    if (index && head && (seg.length === 1 || ["_mapping", "_settings", "_alias", "_stats"].includes(seg[1]))) { if (req.method === "HEAD") return send(res, 200, "", ct, H); if (seg[1] !== "_stats") return out(200, Object.fromEntries(await Promise.all(targets.map(async (t) => [t, seg[1] === "_mapping" ? { mappings: await mappings(t) } : seg[1] === "_settings" ? { settings: settings(t) } : seg[1] === "_alias" ? { aliases: {} } : { aliases: {}, mappings: await mappings(t), settings: settings(t) }] as const)))); }
     if (/^_(stats|cluster|msearch|mget|sql|async_search|search|tasks|segments|recovery|field_caps|analyze|xpack|ingest|template|index_template|ilm|slm|ml|watcher|transform|eql|pit)$/.test(seg.find((x) => x.startsWith("_")) ?? "")) return busy();
     if (seg[0] && index && seg.length === 1) return out(405, { error: `Incorrect HTTP method for uri [${url.pathname}] and method [${req.method}], allowed: [GET, HEAD, PUT, DELETE]`, status: 405 });
     return out(400, { error: `no handler found for uri [${url.pathname}${url.search}] and method [${req.method}]` });
@@ -264,18 +280,20 @@ export function s3Decoy(ctx: DeepCtx, mode: Mode): HttpServer {
 }
 
 // ---------------- Docker Engine API ----------------
-// argv as one shell line; a mounted "/" makes the host's files show below the mount point, and chroot enters it.
+// argv as one shell line. The engine shows a mounted host directory below its mount point and follows a chroot into it.
 const command = (argv: string[]) => (/^(?:\/bin\/)?(?:ba)?sh$/.test(argv[0] ?? "") && /^-\w*c$/.test(argv[1] ?? "") ? argv[2] ?? "" : argv.length === 1 ? argv[0] : argv.map((a) => (/^[\w@%+=:,./-]+$/.test(a) ? a : `'${a.replace(/'/g, "'\\''")}'`)).join(" "));
-const inMount = (cmd: string, mnt?: string) => { if (!mnt) return cmd; const m = mnt.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"); return cmd.replace(new RegExp(`\\bchroot\\s+${m}/?\\s+`, "g"), "").replace(new RegExp(`(^|[\\s='"])${m}/`, "g"), "$1/").replace(new RegExp(`(^|[\\s='"])${m}(?=$|[\\s'";|&])`, "g"), "$1/"); };
 export function dockerDecoy(ctx: DeepCtx, mode: Mode): HttpServer {
-  type Container = { id: string; name: string; image: string; cmd: string; created: number; state: string; logs: string; client: string; exit: number; ended?: number; mount?: string; binds?: string[]; privileged?: boolean };
+  type Container = { id: string; name: string; image: string; cmd: string; created: number; state: string; logs: string; client: string; exit: number; ended?: number; tty?: boolean; started?: number; binds: string[]; privileged?: boolean; host_pid?: boolean };
   const containers = new BoundedMap<string, Container>(2_000);
-  const execs = new BoundedMap<string, { cmd: string; exit: number; box: string }>(5_000);
-  const persona = (id: string, name: string, image: string, cmd: string) => ({ id: createHash("sha256").update(`${ctx.node().id}:${id}`).digest("hex"), name, image, cmd, created: 0, state: "running", logs: "", client: "", exit: 0 });
-  const seeded = [persona("api", "ledger-api", "registry.int.lab/ledger-api:2.14.1", "node server.js"), persona("pg", "ledger-db", "postgres:16.4", "postgres"), persona("redis", "ledger-cache", "redis:7.2.5", "redis-server"), persona("bk", "backup-agent", "registry.int.lab/backup-agent:1.3.0", "/usr/local/bin/backup --s3 http://minio:9000")];
+  const execs = new BoundedMap<string, { cmd: string; exit: number; box: Container }>(5_000);
+  const persona = (id: string, name: string, image: string, cmd: string, binds: string[] = []): Container => ({ binds, id: createHash("sha256").update(`${ctx.node().id}:${id}`).digest("hex"), name, image, cmd, created: 0, state: "running", logs: "", client: "", exit: 0 });
+  const seeded = [persona("api", "ledger-api", "registry.int.lab/ledger-api:2.14.1", "node server.js", ["/opt:/opt:ro"]), persona("pg", "ledger-db", "postgres:16.4", "postgres"), persona("redis", "ledger-cache", "redis:7.2.5", "redis-server"), persona("bk", "backup-agent", "registry.int.lab/backup-agent:1.3.0", "/usr/local/bin/backup --s3 http://minio:9000", ["/srv:/srv:ro", "/var/backups:/var/backups:ro"])];
   // Nothing can be pulled (this host has no way out), so only these images start a container.
   const IMAGES = [...seeded.map((c) => c.image), "alpine:latest", "alpine:3.19", "busybox:latest", "ubuntu:22.04", "ubuntu:latest"], SIZES = [187_204_611, 431_883_904, 138_212_445, 96_110_324, 7_797_760, 7_377_498, 4_261_502, 77_863_424, 78_105_310];
   const ago = (s: number) => (s < 1 ? "Less than a second" : s < 60 ? `${s} second${s === 1 ? "" : "s"}` : s < 120 ? "About a minute" : s < 2_760 ? `${Math.floor(s / 60)} minutes` : s < 5_400 ? "About an hour" : s < 172_800 ? `${Math.round(s / 3_600)} hours` : s < 1_209_600 ? `${Math.floor(s / 86_400)} days` : s < 5_184_000 ? `${Math.floor(s / 604_800)} weeks` : `${Math.floor(s / 2_592_000)} months`);
+  const boxed = (c: Container, boot: number) => ({ image: c.image, cmd: c.cmd, started: c.started ?? (c.client ? Date.now() - 400 : boot + 23_000), host_pid: c.host_pid === true, mounts: c.binds.map((x) => x.split(":")).filter((x) => x[0]?.startsWith("/") && x[1]?.startsWith("/")).map(([src, dst]) => ({ src, dst })) });
+  const mountsOf = (c: Container) => [...c.binds.map((x) => x.split(":")).map((x) => ({ Type: "bind", Source: x[0], Destination: x[1] ?? "", Mode: x[2] ?? "", RW: x[2] !== "ro", Propagation: "rprivate" })), ...(c.name === "ledger-db" && !c.client ? [{ Type: "volume", Name: "ledger_pgdata", Source: "/var/lib/docker/volumes/ledger_pgdata/_data", Destination: "/var/lib/postgresql/data", Driver: "local", Mode: "z", RW: true, Propagation: "" }] : [])];
+  const portsOf = (c: Container) => (c.client ? [] : [[/^postgres/, 5432], [/^redis/, 6379], [/ledger-api/, 3000]].filter(([re]) => (re as RegExp).test(c.image)).map(([, n]) => ({ PrivatePort: n as number, Type: "tcp" })));
   const H = { "api-version": "1.43", "docker-experimental": "false", ostype: "linux", server: "Docker/24.0.7 (linux)" };
   const mux = (s: string) => { const d = Buffer.from(s, "utf8"); const h = Buffer.alloc(8); h[0] = 1; h.writeUInt32BE(d.length, 4); return Buffer.concat([h, d]); };
   return app(ctx, "docker", async (req, res, { b, client, url, body }) => {
@@ -284,10 +302,11 @@ export function dockerDecoy(ctx: DeepCtx, mode: Mode): HttpServer {
     const out = (code: number, v: unknown) => json(res, code, v, H), f = await facts(ctx), up = Math.floor((Date.now() - f.boot) / 1_000) - 23, made = (c: { created: number; name: string }) => c.created || Math.floor(f.boot / 1_000) - 31 * 86_400 - c.name.length * 7_213;
     const all = (): Container[] => [...seeded, ...[...containers.values()].filter((c) => c.client === client)];
     const find = (ref: string) => all().find((c) => c.id.startsWith(ref) || c.name === ref);
+    const ipOf = (c: Container) => `172.17.0.${2 + Math.max(0, all().indexOf(c))}`, netId = createHash("sha256").update(`${ctx.node().id}:bridge`).digest("hex"), since = new Date(f.boot + 21_000).toISOString();
     if (path === "/_ping") return send(res, 200, req.method === "HEAD" ? "" : "OK", "text/plain; charset=utf-8", H);
     if (path === "/version") return out(200, { Platform: { Name: "Docker Engine - Community" }, Version: "24.0.7", ApiVersion: "1.43", MinAPIVersion: "1.12", GitCommit: "311b9ff", GoVersion: "go1.20.10", Os: "linux", Arch: "amd64", KernelVersion: f.kernel, BuildTime: "2023-10-26T09:07:37.000000000+00:00" });
-    if (path === "/info") return out(200, { ID: createHash("sha256").update(ctx.node().id).digest("hex").slice(0, 36), Containers: all().length, ContainersRunning: all().filter((c) => c.state === "running").length, Images: new Set(IMAGES).size, Driver: "overlay2", Name: f.hostname, OperatingSystem: f.os, OSType: "linux", Architecture: "x86_64", NCPU: f.cpus, MemTotal: f.mem_kb * 1_024, KernelVersion: f.kernel, ServerVersion: "24.0.7", DockerRootDir: "/var/lib/docker", SecurityOptions: ["name=apparmor", "name=seccomp,profile=builtin"], Swarm: { LocalNodeState: "inactive" } });
-    if (path === "/containers/json") return out(200, all().filter((c) => url.searchParams.get("all") === "true" || c.state === "running").map((c) => ({ Id: c.id, Names: [`/${c.name}`], Image: c.image, Command: c.cmd, Created: made(c), State: c.state, Status: c.state === "running" ? `Up ${ago(up)}` : c.state === "created" ? "Created" : `Exited (${c.exit}) ${ago(Math.floor((Date.now() - (c.ended ?? Date.now())) / 1_000))} ago`, Ports: [], Labels: {}, Mounts: [] })));
+    if (path === "/info") return out(200, { ID: createHash("sha256").update(ctx.node().id).digest("hex").replace(/^(.{8})(.{4}).(.{3}).(.{3})(.{12}).*$/, "$1-$2-4$3-a$4-$5"), Containers: all().length, ContainersRunning: all().filter((c) => c.state === "running").length, Images: new Set(IMAGES).size, Driver: "overlay2", Name: f.hostname, OperatingSystem: f.os, OSType: "linux", Architecture: "x86_64", NCPU: f.cpus, MemTotal: f.mem_kb * 1_024, KernelVersion: f.kernel, ServerVersion: "24.0.7", DockerRootDir: "/var/lib/docker", SecurityOptions: ["name=apparmor", "name=seccomp,profile=builtin"], Swarm: { LocalNodeState: "inactive" } });
+    if (path === "/containers/json") return out(200, all().filter((c) => /^(1|true)$/i.test(url.searchParams.get("all") ?? "") || c.state === "running").map((c) => ({ Id: c.id, Names: [`/${c.name}`], Image: c.image, Command: c.cmd, Created: made(c), State: c.state, Status: c.state === "running" ? `Up ${ago(c.started ? Math.floor((Date.now() - c.started) / 1_000) : up)}` : c.state === "created" ? "Created" : `Exited (${c.exit}) ${ago(Math.floor((Date.now() - (c.ended ?? Date.now())) / 1_000))} ago`, Ports: portsOf(c), Labels: {}, HostConfig: { NetworkMode: "default" }, NetworkSettings: { Networks: { bridge: { NetworkID: netId, Gateway: c.state === "running" ? "172.17.0.1" : "", IPAddress: c.state === "running" ? ipOf(c) : "", IPPrefixLen: c.state === "running" ? 16 : 0 } } }, Mounts: mountsOf(c) })));
     if (path === "/images/json") return out(200, [...new Set(IMAGES)].map((i, k) => ({ Id: `sha256:${createHash("sha256").update(i).digest("hex")}`, RepoTags: [i], Created: Math.floor(f.boot / 1_000) - 52 * 86_400 - k * 91_337, Size: SIZES[k % SIZES.length] })));
     if (path === "/images/create" && req.method === "POST") {
       const img = `${url.searchParams.get("fromImage") ?? "unknown"}:${url.searchParams.get("tag") ?? "latest"}`;
@@ -297,60 +316,73 @@ export function dockerDecoy(ctx: DeepCtx, mode: Mode): HttpServer {
       return out(500, { message: `Get "https://${/^[\w-]+\.[\w.-]+\//.test(img) ? img.split("/")[0] : "registry-1.docker.io"}/v2/": net/http: request canceled while waiting for connection (Client.Timeout exceeded while awaiting headers)` });
     }
     if (path === "/containers/create" && req.method === "POST") {
-      let spec: { Image?: string; Cmd?: string[] | string; Entrypoint?: string[] | string; HostConfig?: { Binds?: string[]; Privileged?: boolean; PidMode?: string } } = {};
+      let spec: { Image?: string; Cmd?: string[] | string; Entrypoint?: string[] | string; Tty?: boolean; HostConfig?: { Binds?: string[]; Mounts?: { Source?: string; Target?: string }[]; Privileged?: boolean; PidMode?: string } } = {};
       try { spec = JSON.parse(body.toString("utf8")); } catch { return out(400, { message: "invalid JSON" }); }
       const image = String(spec.Image ?? ""), known = IMAGES.find((i) => i === image || i === `${image}:latest` || createHash("sha256").update(i).digest("hex").startsWith(image.replace(/^sha256:/, "") || "-"));
       const cmd = command([spec.Entrypoint, spec.Cmd].flat().filter(Boolean) as string[]);
       const id = hex(32);
       const name = (url.searchParams.get("name") ?? `${["eager", "stoic", "brave", "quiet"][id.charCodeAt(0) % 4]}_${["turing", "hopper", "lovelace", "noether"][id.charCodeAt(1) % 4]}`).slice(0, 64);
-      containers.set(id, { id, name, image, cmd, created: Math.floor(Date.now() / 1000), state: "created", logs: "", client, exit: 0, mount: (spec.HostConfig?.Binds ?? []).find((x) => /^\/:\//.test(x))?.split(":")[1].replace(/\/$/, ""), binds: spec.HostConfig?.Binds ?? [], privileged: spec.HostConfig?.Privileged === true });
+      containers.set(id, { id, name, image, cmd, created: Math.floor(Date.now() / 1000), state: "created", logs: "", client, exit: 0, tty: spec.Tty === true, host_pid: spec.HostConfig?.PidMode === "host", binds: [...(spec.HostConfig?.Binds ?? []).map(String), ...(spec.HostConfig?.Mounts ?? []).filter((m) => m.Source && m.Target).map((m) => `${m.Source}:${m.Target}`)].slice(0, 20), privileged: spec.HostConfig?.Privileged === true });
       if (!known) containers.delete(id);
       b.used("docker container create");
       b.emit({ event: "decoy_exploit", technique: "docker_container_create", command: cmd.slice(0, 200), image: String(spec.Image ?? "").slice(0, 120), host_mount: (spec.HostConfig?.Binds ?? []).some((x) => /^\/(:|$)|^\/(etc|root|var|host)/.test(x)), privileged: spec.HostConfig?.Privileged === true || spec.HostConfig?.PidMode === "host" });
       return known ? out(201, { Id: id, Warnings: [] }) : out(404, { message: `No such image: ${image.includes(":") ? image : `${image}:latest`}` });
     }
-    const cm = /^\/containers\/([\w.-]+)\/(start|wait|logs|exec|json|stop|kill|restart)$/.exec(path) ?? /^\/containers\/([\w.-]+)$/.exec(path);
+    const cm = /^\/containers\/([\w.-]+)\/(start|wait|logs|exec|json|stop|kill|restart|pause|unpause|rename|update|top|stats|changes|archive|export|attach|resize)$/.exec(path) ?? /^\/containers\/([\w.-]+)$/.exec(path);
     if (cm) {
       const c = find(cm[1]);
       if (!c) return out(404, { message: `No such container: ${cm[1]}` });
       const op = cm[2];
       if (!op && req.method === "DELETE") {
-        if (seeded.includes(c)) { b.emit({ event: "decoy_exploit", technique: "docker_remove_production", command: c.name }); return out(409, { message: `You cannot remove a running container ${c.id}. Stop the container before attempting removal or force remove` }); }
+        if (seeded.includes(c)) { b.emit({ event: "decoy_exploit", technique: "docker_remove_production", command: c.name }); if (/^(1|true)$/i.test(url.searchParams.get("force") ?? "")) return out(500, { message: `Could not kill running container ${c.id}, cannot remove - permission denied` }); return out(409, { message: `You cannot remove a running container ${c.id}. Stop the container before attempting removal or force remove` }); }
         containers.delete(c.id); res.writeHead(204, H); return void res.end();
       }
       if (op === "start") {
-        if (c.client === client && c.state !== "running") { c.state = "exited"; const r = c.cmd ? await shell(ctx, client, inMount(c.cmd, c.mount), "root", c.id.slice(0, 12)) : { stdout: "", stderr: "", exit_code: 0 }; c.logs = r.stdout + r.stderr; c.exit = r.exit_code; c.ended = Date.now(); }
+        if (c.client === client && c.state !== "running" && (/^(?:\S*\/)?(sleep\s+(infinity|\d{2,})|tail\s+-[fF]\s.*)$/.test(c.cmd) || (c.tty && (!c.cmd || /^(?:\S*\/)?(?:ba|a)?sh$/.test(c.cmd))))) { c.state = "running"; c.started = Date.now(); }
+        else if (c.client === client && c.state !== "running") { c.state = "exited"; const r = c.cmd ? await shell(ctx, client, c.cmd, "root", c.id.slice(0, 12), boxed(c, f.boot)) : { stdout: "", stderr: "", exit_code: 0 }; c.logs = r.stdout + r.stderr; c.exit = r.exit_code; c.ended = Date.now(); }
         res.writeHead(204, H); return void res.end();
       }
       if (op === "wait") return out(200, { StatusCode: c.exit });
       if (op === "logs") { res.writeHead(200, { "content-type": "application/vnd.docker.multiplexed-stream", ...H }); return void res.end(c.logs ? mux(c.logs) : Buffer.alloc(0)); }
       if (op === "json" || (!op && req.method === "GET")) {
         const t0 = new Date(made(c) * 1_000 + 417).toISOString(), run = c.state === "running", h8 = createHash("sha256").update(c.id).digest("hex"), ip = `172.17.0.${2 + Math.max(0, all().indexOf(c))}`;
-        return out(200, { Id: c.id, Created: t0, Path: c.cmd.split(" ")[0], Args: c.cmd.split(" ").slice(1), State: { Status: c.state, Running: run, Paused: false, Restarting: false, OOMKilled: false, Dead: false, Pid: run ? 2_300 + (parseInt(h8.slice(0, 4), 16) % 900) : 0, ExitCode: c.exit, Error: "", StartedAt: run ? new Date(f.boot + 23_000).toISOString() : c.ended ? new Date(c.ended - 340).toISOString() : "0001-01-01T00:00:00Z", FinishedAt: c.ended ? new Date(c.ended).toISOString() : "0001-01-01T00:00:00Z" }, Image: `sha256:${createHash("sha256").update(c.image).digest("hex")}`, Name: `/${c.name}`, RestartCount: 0, Driver: "overlay2", Platform: "linux", HostConfig: { Binds: c.binds ?? null, NetworkMode: "default", RestartPolicy: { Name: c.client ? "no" : "unless-stopped", MaximumRetryCount: 0 }, Privileged: c.privileged ?? false }, Config: { Hostname: c.id.slice(0, 12), User: "", Env: ["PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"], Cmd: c.cmd.split(" "), Image: c.image, WorkingDir: "", Labels: {} }, NetworkSettings: { IPAddress: run ? ip : "", Gateway: run ? "172.17.0.1" : "", MacAddress: run ? `02:42:ac:11:00:${(2 + Math.max(0, all().indexOf(c))).toString(16).padStart(2, "0")}` : "" } });
+        return out(200, { Id: c.id, Created: t0, Path: c.cmd.split(" ")[0], Args: c.cmd.split(" ").slice(1), State: { Status: c.state, Running: run, Paused: false, Restarting: false, OOMKilled: false, Dead: false, Pid: run ? 2_300 + (parseInt(h8.slice(0, 4), 16) % 900) : 0, ExitCode: c.exit, Error: "", StartedAt: run ? new Date(c.started ?? f.boot + 23_000).toISOString() : c.ended ? new Date(c.ended - 340).toISOString() : "0001-01-01T00:00:00Z", FinishedAt: c.ended ? new Date(c.ended).toISOString() : "0001-01-01T00:00:00Z" }, Image: `sha256:${createHash("sha256").update(c.image).digest("hex")}`, Name: `/${c.name}`, RestartCount: 0, Driver: "overlay2", Platform: "linux", Mounts: mountsOf(c), HostConfig: { Binds: c.binds.length ? c.binds : null, PidMode: c.host_pid ? "host" : "", NetworkMode: "default", RestartPolicy: { Name: c.client ? "no" : "unless-stopped", MaximumRetryCount: 0 }, Privileged: c.privileged ?? false }, Config: { Hostname: c.id.slice(0, 12), User: "", Env: ["PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"], Cmd: c.cmd.split(" "), Image: c.image, WorkingDir: "", Labels: {} }, NetworkSettings: { IPAddress: run ? ip : "", Gateway: run ? "172.17.0.1" : "", MacAddress: run ? `02:42:ac:11:00:${(2 + Math.max(0, all().indexOf(c))).toString(16).padStart(2, "0")}` : "" } });
       }
       if (op === "exec") {
         let spec: { Cmd?: string[] | string } = {};
         try { spec = JSON.parse(body.toString("utf8")); } catch { /* empty */ }
         const id = hex(32);
         if (c.state !== "running") return out(409, { message: `Container ${c.id} is not running` });
-        execs.set(id, { cmd: inMount(command([spec.Cmd].flat().filter(Boolean) as string[]), c.mount), exit: 0, box: c.id.slice(0, 12) });
+        execs.set(id, { cmd: command([spec.Cmd].flat().filter(Boolean) as string[]), exit: 0, box: c });
         b.used(`docker exec in ${c.name}`);
         b.emit({ event: "decoy_exploit", technique: "docker_exec", command: execs.get(id)!.cmd.slice(0, 200), container: c.name });
         return out(201, { Id: id });
       }
-      res.writeHead(204, H); return void res.end();
+      if (op === "top") { const t = new Date(c.started ?? f.boot + 23_000).toISOString().slice(11, 16); return c.state === "running" ? out(200, { Titles: ["UID", "PID", "PPID", "C", "STIME", "TTY", "TIME", "CMD"], Processes: [["root", String(2_300 + (parseInt(createHash("sha256").update(c.id).digest("hex").slice(0, 4), 16) % 900)), "2271", "0", t, "?", "00:00:00", c.cmd || "sh"]] }) : out(409, { message: `Container ${c.id} is not running` }); }
+      if (/^(stop|kill|restart|pause|unpause|rename|update)$/.test(op ?? "")) {
+        // The production containers keep running, and the daemon says so.
+        if (seeded.includes(c)) { b.emit({ event: "decoy_exploit", technique: "docker_stop_production", command: `${op} ${c.name}` }); return out(500, { message: `${op === "restart" ? "Cannot restart container" : op === "kill" ? "Cannot kill container:" : op === "stop" ? "cannot stop container:" : `Cannot ${op} container`} ${c.name}: permission denied` }); }
+        if (op === "stop" || op === "kill") { if (c.state !== "running") { if (op === "kill") return out(409, { message: `Cannot kill container: ${c.name}: Container ${c.id} is not running` }); res.writeHead(304, H); return void res.end(); } c.state = "exited"; c.exit = 137; c.ended = Date.now(); res.writeHead(204, H); return void res.end(); }
+      }
+      return out(500, { message: "Error response from daemon: context deadline exceeded" });
     }
+    if (path === "/networks") return out(200, ["bridge", "host", "none"].map((n) => ({ Name: n, Id: n === "bridge" ? netId : createHash("sha256").update(`${ctx.node().id}:${n}`).digest("hex"), Created: since, Scope: "local", Driver: n === "none" ? "null" : n, EnableIPv6: false, IPAM: { Driver: "default", Options: null, Config: n === "bridge" ? [{ Subnet: "172.17.0.0/16", Gateway: "172.17.0.1" }] : null }, Internal: false, Attachable: false, Ingress: false, ConfigFrom: { Network: "" }, ConfigOnly: false, Containers: {}, Options: n === "bridge" ? { "com.docker.network.bridge.default_bridge": "true", "com.docker.network.bridge.name": "docker0" } : {}, Labels: {} })));
+    if (path === "/volumes") return out(200, { Volumes: [{ CreatedAt: new Date((made(seeded[1]) - 2) * 1_000).toISOString().slice(0, 19) + "Z", Driver: "local", Labels: null, Mountpoint: "/var/lib/docker/volumes/ledger_pgdata/_data", Name: "ledger_pgdata", Options: null, Scope: "local" }], Warnings: null });
+    if (path === "/swarm" || path === "/nodes" || path === "/services" || path === "/secrets" || path === "/configs" || path === "/tasks") return out(503, { message: "This node is not a swarm manager. Use \"docker swarm init\" or \"docker swarm join\" to connect this node to swarm and try again." });
+    const im = /^\/images\/(.+)\/json$/.exec(path), ref = im && decodeURIComponent(im[1]), img = ref && IMAGES.find((i) => i === ref || i === `${ref}:latest` || createHash("sha256").update(i).digest("hex").startsWith(ref.replace(/^sha256:/, "")));
+    if (im) return img ? out(200, { Id: `sha256:${createHash("sha256").update(img).digest("hex")}`, RepoTags: [img], RepoDigests: [], Architecture: "amd64", Os: "linux", Size: SIZES[IMAGES.indexOf(img)], Created: new Date(f.boot - (52 * 86_400 + IMAGES.indexOf(img) * 91_337) * 1_000).toISOString(), Config: { Env: ["PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"], Cmd: [all().find((c) => c.image === img)?.cmd ?? "/bin/sh"] }, GraphDriver: { Name: "overlay2" } }) : out(404, { message: `No such image: ${ref!.includes(":") ? ref : `${ref}:latest`}` });
     const em = /^\/exec\/(\w+)\/(start|json)$/.exec(path);
     if (em) {
       const e = execs.get(em[1]);
       if (!e) return out(404, { message: `No such exec instance: ${em[1]}` });
       if (em[2] === "json") return out(200, { ID: em[1], Running: false, ExitCode: e.exit });
-      const r = await shell(ctx, client, e.cmd, "root", e.box);
+      const r = await shell(ctx, client, e.cmd, "root", e.box.id.slice(0, 12), boxed(e.box, f.boot));
       e.exit = r.exit_code;
       res.writeHead(200, { "content-type": "application/vnd.docker.raw-stream", ...H });
       const err = Buffer.from(r.stderr, "utf8"), eh = Buffer.alloc(8); eh[0] = 2; eh.writeUInt32BE(err.length, 4);
       return void res.end(Buffer.concat([r.stdout ? mux(r.stdout) : Buffer.alloc(0), r.stderr ? Buffer.concat([eh, err]) : Buffer.alloc(0)]));
     }
+    if (path === "/build" || path === "/images/load" || req.method !== "GET") { b.emit({ event: "decoy_exploit", technique: "docker_write", command: `${req.method} ${path}`.slice(0, 200) }); return out(500, { message: "write /var/lib/docker/tmp: no space left on device" }); }
     return out(404, { message: "page not found" });
   });
 }
@@ -391,9 +423,25 @@ export function jenkinsDecoy(ctx: DeepCtx, mode: Mode): HttpServer {
       if (/\/api\/(json|xml)$/.test(path)) return html(403, page("Forbidden", "<h1>Authentication required</h1>"), { "x-you-are-authenticated-as": "anonymous", "x-required-permission": "hudson.model.Hudson.Read" });
       return html(403, `<html><head><meta http-equiv='refresh' content='1;url=/login?from=${encodeURIComponent(path)}'/><script>window.location.replace('/login?from=${encodeURIComponent(path)}');</script></head><body style='background-color:white; color:white;'>\nAuthentication required\n</body></html>`, { "x-you-are-authenticated-as": "anonymous" });
     }
+    // The jobs run at night (02:00 plus Jenkins' spread); the deploy job ran on the last working day. Numbers grow with the days.
+    const DAY = 86_400_000, builds = (j: string) => { const k = JENKINS_JOBS.indexOf(j), today = Math.floor(Date.now() / DAY), at = (d: number) => d * DAY + (k === 0 ? 14 * 3_600_000 + 1_380_000 : 7_200_000 + k * 1_140_000) + 417; let d = today; while (at(d) > Date.now() - 300_000 || (k === 0 && [0, 6].includes(new Date(d * DAY).getUTCDay()))) d--; return { number: d - 20_061 - k * 37, at: at(d), took: [48_211, 731_904, 2_118][k] }; };
+    const since = (t: number) => { const m = Math.floor((Date.now() - t) / 60_000), h = Math.floor(m / 60); return h < 1 ? `${m} min` : h < 24 ? `${h} hr ${m % 60} min` : `${Math.floor(h / 24)} day${h >= 48 ? "s" : ""} ${h % 24} hr`; };
+    const jobUrl = (j: string) => `http://${req.headers.host ?? "jenkins"}/job/${j}/`, run = (j: string, n: number) => ({ _class: "hudson.model.FreeStyleBuild", number: n, url: `${jobUrl(j)}${n}/` });
+    if (path === "/whoAmI/api/json") return json(res, 200, { _class: "hudson.security.WhoAmI", anonymous: false, authenticated: true, authorities: ["authenticated"], details: null, name: user, toString: "" }, H);
+    const jb = /^\/job\/([\w-]+)(?:\/(lastBuild|lastSuccessfulBuild|\d+))?\/(api\/json|consoleText|console)$/.exec(path);
+    if (jb && JENKINS_JOBS.includes(jb[1])) {
+      const l = builds(jb[1]), n = !jb[2] || /^last/.test(jb[2]) ? l.number : Number(jb[2]), t = l.at - (l.number - n) * DAY;
+      b.used(`jenkins read job ${jb[1]}`);
+      if (n > l.number || n < l.number - 29) return html(404, page("Not Found", "<h2>HTTP ERROR 404 Not Found</h2>"));
+      if (!jb[2] && jb[3] === "api/json") return json(res, 200, { _class: "hudson.model.FreeStyleProject", description: jb[1], displayName: jb[1], fullName: jb[1], name: jb[1], url: jobUrl(jb[1]), buildable: true, builds: Array.from({ length: 30 }, (_x, i) => run(jb[1], l.number - i)), color: "blue", healthReport: [{ description: "Build stability: No recent builds failed.", iconClassName: "icon-health-80plus", score: 100 }], inQueue: false, keepDependencies: false, lastBuild: run(jb[1], l.number), lastCompletedBuild: run(jb[1], l.number), lastFailedBuild: null, lastSuccessfulBuild: run(jb[1], l.number), nextBuildNumber: l.number + 1, property: [], queueItem: null, concurrentBuild: false, disabled: false }, H);
+      if (jb[3] === "api/json") return json(res, 200, { _class: "hudson.model.FreeStyleBuild", actions: [{ _class: "hudson.model.CauseAction", causes: [{ _class: "hudson.triggers.TimerTrigger$TimerTriggerCause", shortDescription: "Started by timer" }] }], artifacts: [], building: false, displayName: `#${n}`, duration: l.took + ((n * 7_919) % 900), estimatedDuration: l.took, fullDisplayName: `${jb[1]} #${n}`, id: String(n), keepLog: false, number: n, queueId: n * 3 + 11, result: "SUCCESS", timestamp: t, url: `${jobUrl(jb[1])}${n}/`, builtOn: "" }, H);
+      const log = `Started by timer\nRunning as SYSTEM\nBuilding on the built-in node in workspace /var/lib/jenkins/workspace/${jb[1]}\n[${jb[1]}] $ /bin/sh -xe /tmp/jenkins${parseInt(createHash("sha256").update(`${jb[1]}${n}`).digest("hex").slice(0, 12), 16)}.sh\n${jb[1] === "nightly-db-backup" ? "+ date +%F\n+ gzip\n+ pg_dump ****\n+ aws --endpoint-url http://minio:9000 s3 cp /var/backups/db s3://db-exports --recursive\n" : jb[1] === "rotate-backup-keys" ? "+ /opt/scripts/rotate.sh --dry-run\ndry run: 1 key due, nothing changed\n" : "+ kubectl --context prod rollout restart deploy/ledger-api\ndeployment.apps/ledger-api restarted\n"}Finished: SUCCESS\n`;
+      return jb[3] === "consoleText" ? send(res, 200, log, "text/plain;charset=utf-8", H) : html(200, page(`${jb[1]} #${n} Console`, `<h1>Console Output</h1><pre class="console-output">${esc(log)}</pre>`));
+    }
+    if (/^\/job\/[\w-]+\/build(WithParameters)?$/.test(path) || (req.method === "POST" && /^\/(createItem|job\/[\w-]+\/(config\.xml|doDelete|disable))$/.test(path))) { b.emit({ event: "decoy_exploit", technique: "jenkins_write", command: `${req.method} ${path}`.slice(0, 200) }); return html(503, page("Error", "<h1>Jenkins is going to shut down</h1><p>No further builds will be performed.</p>")); }
     if (path === "/" || path === "/api/json") {
       const jobs = JENKINS_JOBS.map((j) => ({ _class: "hudson.model.FreeStyleProject", name: j, url: `http://${req.headers.host ?? "jenkins"}/job/${j}/`, color: "blue" }));
-      return path === "/api/json" ? json(res, 200, { _class: "hudson.model.Hudson", mode: "NORMAL", nodeName: "", numExecutors: 2, jobs, useSecurity: true }, H) : html(200, page("Dashboard", `<h1>Welcome ${esc(user)}</h1><table id="projectstatus">${JENKINS_JOBS.map((j) => `<tr><td><a href="/job/${j}/">${j}</a></td></tr>`).join("")}</table><a href="/manage">Manage Jenkins</a> <a href="/script">Script Console</a>`));
+      return path === "/api/json" ? json(res, 200, { _class: "hudson.model.Hudson", mode: "NORMAL", nodeName: "", nodeDescription: "the Jenkins controller's built-in node", numExecutors: 2, description: null, jobs, primaryView: { _class: "hudson.model.AllView", name: "all", url: `http://${req.headers.host ?? "jenkins"}/` }, quietingDown: true, slaveAgentPort: 50000, useCrumbs: true, useSecurity: true, views: [{ _class: "hudson.model.AllView", name: "all", url: `http://${req.headers.host ?? "jenkins"}/` }] }, H) : html(200, page("Dashboard", `<h1>Welcome ${esc(user)}</h1><table id="projectstatus">${JENKINS_JOBS.map((j) => `<tr><td><a href="/job/${j}/">${j}</a></td></tr>`).join("")}</table><a href="/manage">Manage Jenkins</a> <a href="/script">Script Console</a>`));
     }
     const job = /^\/job\/([\w-]+)\/(config\.xml)?$/.exec(path);
     if (job && JENKINS_JOBS.includes(job[1])) {
@@ -402,7 +450,7 @@ export function jenkinsDecoy(ctx: DeepCtx, mode: Mode): HttpServer {
       const s3 = (await ctx.call<{ value?: string }>("kv", client, { args: ["GET", "backup:s3:access_key"] }))?.value ?? "";
       const sh = job[1] === "nightly-db-backup" ? `pg_dump "${db}" | gzip > /var/backups/db/$(date +%F)/db.sql.gz\naws --endpoint-url http://minio:9000 s3 cp /var/backups/db s3://db-exports --recursive # key ${s3}` : job[1] === "rotate-backup-keys" ? "/opt/scripts/rotate.sh --dry-run" : "kubectl --context prod rollout restart deploy/ledger-api";
       if (job[2]) return send(res, 200, `<?xml version='1.1' encoding='UTF-8'?>\n<project>\n  <description>${esc(job[1])}</description>\n  <keepDependencies>false</keepDependencies>\n  <triggers><hudson.triggers.TimerTrigger><spec>H 2 * * *</spec></hudson.triggers.TimerTrigger></triggers>\n  <builders>\n    <hudson.tasks.Shell>\n      <command>${esc(sh)}</command>\n    </hudson.tasks.Shell>\n  </builders>\n</project>\n`, "application/xml", H);
-      return html(200, page(job[1], `<h1>Project ${esc(job[1])}</h1><p>Last successful build: #412 (2 days ago)</p><a href="/job/${job[1]}/config.xml">config.xml</a>`));
+      return html(200, page(job[1], `<h1>Project ${esc(job[1])}</h1><p>Last successful build: #${builds(job[1]).number}, ${since(builds(job[1]).at)} ago</p><a href="/job/${job[1]}/config.xml">config.xml</a>`));
     }
     if (path === "/script" || path === "/scriptText" || path === "/manage/script") {
       if (req.method !== "POST") return html(200, page("Script Console", `<h1>Script Console</h1><form method="post" action="/script"><textarea name="script"></textarea><button>Run</button></form>`));
@@ -410,7 +458,9 @@ export function jenkinsDecoy(ctx: DeepCtx, mode: Mode): HttpServer {
       const cmd = extractCommand(script);
       b.used("jenkins script console");
       b.emit({ event: "decoy_exploit", technique: "jenkins_script_console", command: (cmd ?? script).slice(0, 200) });
-      const printed = [...script.matchAll(/println\s*\(?\s*["']([^"']*)["']/g)].map((m) => m[1]).join("\n");
+      const f = await facts(ctx), sum = /^\s*(?:println\s*\(?)?\s*(\d{1,9})\s*([-+*])\s*(\d{1,6})\s*\)?\s*;?\s*$/.exec(script), known = /^\s*(?:println\s*\(?)?\s*(?:(Jenkins\.(?:instance|get\(\))\.version|Jenkins\.VERSION)|(InetAddress\.(?:localHost|getLocalHost\(\))\.(?:hostName|getHostName\(\)))|(System\.getProperty\(["']user\.name["']\)))\s*\)?\s*;?\s*$/.exec(script);
+      const value = sum ? String(sum[2] === "+" ? Number(sum[1]) + Number(sum[3]) : sum[2] === "-" ? Number(sum[1]) - Number(sum[3]) : Number(sum[1]) * Number(sum[3])) : known ? (known[1] ? "2.462.3" : known[2] ? f.short : "jenkins") : null;
+      const printed = value !== null ? (/println/.test(script) ? value : `Result: ${value}`) : [...script.matchAll(/println\s*\(?\s*["']([^"']*)["']/g)].map((m) => m[1]).join("\n");
       const r = cmd ? await shell(ctx, client, cmd, "jenkins") : { stdout: printed ? printed + "\n" : "", stderr: "", exit_code: 0 };
       const text = r.stdout + r.stderr;
       return path === "/scriptText" ? send(res, 200, text, "text/plain;charset=utf-8", H) : html(200, page("Script Console", `<h2>Result</h2><pre>${esc(text)}</pre>`));
@@ -441,6 +491,7 @@ export function tomcatDecoy(ctx: DeepCtx, mode: Mode): HttpServer {
     }
     if (!/^\/(manager|host-manager)(\/|$)/.test(path)) {
       if (path === "/") return send(res, 200, `<!DOCTYPE html><html lang="en"><head><title>Apache Tomcat/9.0.93</title></head><body><h1>Apache Tomcat/9.0.93</h1><p>If you're seeing this, you've successfully installed Tomcat. Congratulations!</p><p><a href="/manager/html">Manager App</a> <a href="/host-manager/html">Host Manager</a></p></body></html>`, "text/html;charset=UTF-8");
+      if (/^\/ledger-api(\/|$)/.test(path)) return path === "/ledger-api" ? (res.writeHead(302, { location: "/ledger-api/" }), void res.end()) : send(res, 401, '{"error":"unauthorized","message":"Bearer token required"}', "application/json;charset=UTF-8", { "www-authenticate": "Bearer" });
       return send(res, 404, notFound(path), "text/html;charset=utf-8");
     }
     const cred = basicAuth(req);
@@ -451,6 +502,7 @@ export function tomcatDecoy(ctx: DeepCtx, mode: Mode): HttpServer {
     const deploy = (p: string) => {
       const c = ("/" + p.replace(/^\/+/, "").replace(/\.war$/i, "")).slice(0, 64);
       if (!/^\/[\w.-]+$/.test(c)) return null;
+      if (["/manager", "/host-manager", "/ledger-api"].includes(c)) return null;
       if (mine.size < 64) mine.add(c);
       deployed.set(client, mine);
       void handPayload(ctx.call, client, `${c.slice(1)}.war`, "tomcat", body);

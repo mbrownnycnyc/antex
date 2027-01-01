@@ -2,6 +2,7 @@
 // /proc and Redis INFO, because a decoy detector compares them with each other, again days later, and with the
 // next decoy. Everything is a pure function of (secret, host, time). It depends on the host and not on the
 // attacker: one agent arriving from two addresses must meet the same machine.
+import { EL_DAEMONS } from "./centos.ts";
 import { rngFor } from "./rng.ts";
 
 const SEC = 1_000, MIN = 60_000, DAY = 86_400_000;
@@ -76,7 +77,7 @@ export class Machine {
     return { total: t, free: k(free), available: k(free + (cached + slab) * 0.86 + buffers), buffers: k(buffers), cached: k(cached), slab: k(slab), shared: k(1_100 + r.int(300, 9_000)), swapTotal, swapFree: swapTotal - (swapTotal ? k(r.int(0, 52_000) * warm) : 0) };
   }
 
-  ps(now: number, extra: Extra[], self?: { user: string; cmd: string }): Proc[] {
+  ps(now: number, extra: Extra[], self?: { user: string; cmd: string; tty?: string }): Proc[] {
     const boot = this.boot(now), up = (now - boot) / SEC, out: Proc[] = [], taken = new Set(extra.map((e) => e.pid));
     const add = (pid: number, ppid: number, user: string, cmd: string, vsz: number, rss: number, share: number, after: number, stat: string, tty = "?") => {
       if (taken.has(pid)) return;
@@ -91,12 +92,12 @@ export class Machine {
     let pid = 18 + this.cpus * 5;
     for (const n of KLATE) { kt(pid, n); pid += r.int(1, 4); }
     pid = r.int(330, 380);
-    DAEMONS.forEach(([u, c, v, s], i) => { while (taken.has(pid)) pid++; add(pid, 1, u, c, v + r.int(0, 400) * 4, s + r.int(0, 300) * 4, 2e-6 + r.next() * 1.2e-5, 2 + i, "Ss"); pid += r.int(9, 55); });
+    (/\.el7\./.test(this.kernel) ? EL_DAEMONS : DAEMONS).forEach(([u, c, v, s], i) => { while (taken.has(pid)) pid++; add(pid, 1, u, c, v + r.int(0, 400) * 4, s + r.int(0, 300) * 4, 2e-6 + r.next() * 1.2e-5, 2 + i, "Ss"); pid += r.int(9, 55); });
     while (taken.has(pid)) pid++;
     add(pid, 1, "root", "/sbin/agetty -o -p -- \\u --noclear tty1 linux", 6_172, 1_096 + r.int(0, 30) * 4, 0, 12, "Ss+", "tty1");
     for (const e of extra) {
       const q = this.r("proc", e.cmd), init = e.pid === 1, small = /sshd\b|bash/.test(e.cmd);
-      out.push({ pid: e.pid, ppid: init ? 0 : e.ppid ?? 1, user: e.user, cmd: init ? "/sbin/init" : e.cmd, vsz: init ? 167_500 + q.int(0, 200) * 4 : small ? 15_420 : q.int(4_000, 90_000) * 4, rss: init ? 11_900 + q.int(0, 300) * 4 : small ? 8_600 + q.int(0, 200) * 4 : q.int(1_900, 16_000) * 4, cpuSec: e.start ? 0 : Math.floor(up * (init || small ? 9e-6 : q.next() * 4e-4)), start: e.start ?? boot + (init ? 0 : 5 + q.int(0, 9)) * SEC, tty: e.tty ?? "?", stat: e.stat ?? "Ss" });
+      out.push({ pid: e.pid, ppid: init ? 0 : e.ppid ?? 1, user: e.user, cmd: init ? (/\.el7\./.test(this.kernel) ? "/usr/lib/systemd/systemd --switched-root --system --deserialize 22" : "/sbin/init") : e.cmd, vsz: init ? 167_500 + q.int(0, 200) * 4 : small ? 15_420 : q.int(4_000, 90_000) * 4, rss: init ? 11_900 + q.int(0, 300) * 4 : small ? 8_600 + q.int(0, 200) * 4 : q.int(1_900, 16_000) * 4, cpuSec: e.start ? 0 : Math.floor(up * (init || small ? 9e-6 : q.next() * 4e-4)), start: e.start ?? boot + (init ? 0 : 5 + q.int(0, 9)) * SEC, tty: e.tty ?? "?", stat: e.stat ?? "Ss" });
     }
     for (let i = 0; i < 3; i++) { // idle kernel workers come and go
       const slot = Math.floor(now / (7 * MIN)) - i, w = this.r("kworker", slot);
@@ -104,9 +105,9 @@ export class Machine {
     }
     out.sort((a, b) => a.pid - b.pid);
     if (self) { // the caller's own shell and the command it runs
-      const sh = SHELL_PID;
-      out.push({ pid: sh, ppid: extra.some((e) => e.pid === sh - 1) ? sh - 1 : 1, user: self.user, cmd: extra.some((e) => e.pid === sh - 1) ? "-bash" : "bash", vsz: 8_784, rss: 5_420, cpuSec: 0, start: now - 4 * SEC, tty: TTY, stat: "Ss" });
-      out.push({ pid: sh + 1 + (Math.floor(now / SEC) % 900), ppid: sh, user: self.user, cmd: self.cmd, vsz: 10_072, rss: 3_340, cpuSec: 0, start: now, tty: TTY, stat: "R+" });
+      const sh = SHELL_PID, tty = self.tty ?? TTY;
+      out.push({ pid: sh, ppid: extra.some((e) => e.pid === sh - 1) ? sh - 1 : 1, user: self.user, cmd: extra.some((e) => e.pid === sh - 1) ? (tty === "?" ? `bash -c ${self.cmd}` : "-bash") : "bash", vsz: 8_784, rss: 5_420, cpuSec: 0, start: now - (tty === "?" ? 0 : 4 * SEC), tty, stat: "Ss" });
+      out.push({ pid: sh + 1 + (Math.floor(now / SEC) % 900), ppid: sh, user: self.user, cmd: self.cmd, vsz: 10_072, rss: 3_340, cpuSec: 0, start: now, tty, stat: tty === "?" ? "R" : "R+" });
     }
     return out;
   }
@@ -124,17 +125,17 @@ export class Machine {
   }
 
   free(now: number, unit: "b" | "k" | "m" | "g" | "h"): string {
-    const m = this.mem(now), cache = m.buffers + m.cached + m.slab;
+    const m = this.mem(now), cache = m.buffers + m.cached + m.slab, el = /\.el7\./.test(this.kernel), lead = el || /~20\.04/.test(this.build) ? 7 : 8; // older procps: one column less
     const human = (kb: number): string => {
       if (!kb) return "0B";
       let v = kb, i = 0;
       while (v >= 1_024 && i < 3) { v /= 1_024; i++; }
-      return (i && v < 9.95 ? v.toFixed(1) : String(Math.floor(v))) + ["Ki", "Mi", "Gi", "Ti"][i];
+      return (i && v < 9.95 ? v.toFixed(1) : String(Math.floor(v))) + (el ? ["K", "M", "G", "T"] : ["Ki", "Mi", "Gi", "Ti"])[i];
     };
     const f = (kb: number) => (unit === "h" ? human(kb) : String(unit === "b" ? kb * 1_024 : Math.floor(kb / { k: 1, m: 1_024, g: 1_048_576 }[unit]))).padStart(12);
-    return " ".repeat(8) + ["total", "used", "free", "shared", "buff/cache", "available"].map((x) => x.padStart(12)).join("") + "\n"
-      + "Mem:    " + [m.total, m.total - m.free - cache, m.free, m.shared, cache, m.available].map(f).join("") + "\n"
-      + "Swap:   " + [m.swapTotal, m.swapTotal - m.swapFree, m.swapFree].map(f).join("") + "\n";
+    return " ".repeat(lead) + ["total", "used", "free", "shared", "buff/cache", "available"].map((x) => x.padStart(12)).join("") + "\n"
+      + "Mem:".padEnd(lead) + [m.total, m.total - m.free - cache, m.free, m.shared, cache, m.available].map(f).join("") + "\n"
+      + "Swap:".padEnd(lead) + [m.swapTotal, m.swapTotal - m.swapFree, m.swapFree].map(f).join("") + "\n";
   }
 
   // Files under /proc; null: no such file. Sizes are 0 in a listing, as on a real machine.
@@ -143,7 +144,7 @@ export class Machine {
     switch (path) {
       case "/proc/uptime": return `${up.toFixed(2)} ${(up * this.cpus * (0.955 + 0.03 * this.r("idle").next())).toFixed(2)}\n`;
       case "/proc/loadavg": return `${this.load(now).map((x) => x.toFixed(2)).join(" ")} 1/${180 + this.cpus * 12 + Math.floor(now / (40 * SEC)) % 7} ${SHELL_PID + 1 + (Math.floor(now / SEC) % 900)}\n`;
-      case "/proc/version": return `Linux version ${this.kernel} (buildd@lcy02-amd64-${this.r("buildd").int(11, 99)})${GCC.find(([re]) => re.test(this.build))?.[1] ?? ""} ${this.build}\n`;
+      case "/proc/version": return `Linux version ${this.kernel} (${/\.el7\./.test(this.kernel) ? "mockbuild@kbuilder.bsys.centos.org" : `buildd@lcy02-amd64-${this.r("buildd").int(11, 99)}`})${GCC.find(([re]) => re.test(this.build))?.[1] ?? ""} ${this.build}\n`;
       case "/proc/cmdline": return `BOOT_IMAGE=/boot/vmlinuz-${this.kernel} root=/dev/vda1 ro console=tty1 console=ttyS0\n`;
       case "/proc/swaps": { const m = this.mem(now); return "Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n" + (m.swapTotal ? `/swapfile                               file\t\t${m.swapTotal}\t\t${m.swapTotal - m.swapFree}\t\t-2\n` : ""); }
       case "/proc/stat": {
@@ -174,7 +175,7 @@ export class Machine {
   procList(path: string, procs: () => Proc[]): string[] | null {
     if (path === "/proc") return [...procs().map((p) => String(p.pid)), "self", ...Machine.FILES];
     const m = /^\/proc\/(self|\d+)$/.exec(path);
-    return m && (m[1] === "self" || procs().some((p) => p.pid === Number(m[1]))) ? ["cgroup", "cmdline", "comm", "cwd", "environ", "exe", "limits", "loginuid", "maps", "mountinfo", "mounts", "oom_score", "stat", "status"] : null;
+    return m && (m[1] === "self" || procs().some((p) => p.pid === Number(m[1]))) ? ["cgroup", "cmdline", "comm", "cwd", "environ", "exe", "fd", "limits", "loginuid", "maps", "mountinfo", "mounts", "oom_score", "stat", "status"] : null;
   }
 }
 
@@ -215,8 +216,9 @@ export function psOutput(args: string[], list: Proc[], m: Mem, now: number, me: 
   if (/[^auxefwAHjlLMTZ]/.test(o)) return null;
   if (sort) { const k = sort.replace(/^[-+]/, "").split(",")[0], key = ALIAS[k] ?? k, f = (p: Proc) => (key === "pcpu" ? cpuOf(p, now) : key === "pmem" || key === "rss" ? p.rss : key === "vsz" ? p.vsz : key === "start" || key === "lstart" ? p.start : key === "time" ? p.cpuSec : p.pid); procs.sort((a, b) => (sort!.startsWith("-") ? f(b) - f(a) : f(a) - f(b)) || a.pid - b.pid); }
   const bsd = /u/.test(o) && !picked, all = picked || /[eA]/.test(o) || /a.*x|x.*a/.test(o);
+  const own = list.at(-1)?.tty ?? TTY, mine = (p: Proc) => p.tty === own && (own !== "?" || (p.user === me && p.pid >= SHELL_PID - 1)); // the processes of this terminal, or of this login without one
   if (fmt) {
-    const rows = all ? procs : procs.filter((p) => p.user === me && p.tty === TTY), cols = fmt.filter(Boolean).map((c) => { const [n, t] = c.split("="), f = FIELD[ALIAS[n] ?? n]; return f ? { f, title: c.includes("=") ? t : f[0] } : null; });
+    const rows = all ? procs : procs.filter(mine), cols = fmt.filter(Boolean).map((c) => { const [n, t] = c.split("="), f = FIELD[ALIAS[n] ?? n]; return f ? { f, title: c.includes("=") ? t : f[0] } : null; });
     if (cols.includes(null)) return null;
     const cs = cols as { f: (typeof FIELD)[string]; title: string }[], cell = (t: string, c: (typeof cs)[number], last: boolean) => (c.f[2] ? t.padStart(c.f[1]) : last ? t : t.padEnd(c.f[1]));
     return (heads && cs.some((c) => c.title) ? cs.map((c, i) => cell(c.title, c, i === cs.length - 1)).join(" ") + "\n" : "") + rows.map((p) => cs.map((c, i) => cell(c.f[3](p, now, m), c, i === cs.length - 1)).join(" ") + "\n").join("");
@@ -229,7 +231,7 @@ export function psOutput(args: string[], list: Proc[], m: Mem, now: number, me: 
     const rows = procs.filter((p) => /a/.test(o) || p.user === me).filter((p) => /x/.test(o) || p.tty !== "?");
     return (heads ? "USER         PID %CPU %MEM    VSZ   RSS TTY      STAT START   TIME COMMAND\n" : "") + rows.map((p) => `${short(p.user).padEnd(8)} ${String(p.pid).padStart(7)} ${cpuOf(p, now).toFixed(1).padStart(4)} ${((p.rss * 100) / m.total).toFixed(1).padStart(4)} ${String(p.vsz).padStart(6)} ${String(p.rss).padStart(5)} ${p.tty.padEnd(8)} ${p.stat.padEnd(4)} ${startOf(p.start, now).padEnd(5)} ${`${Math.floor(p.cpuSec / 60)}:${two2(p.cpuSec % 60)}`.padStart(6)} ${cmd(p)}\n`).join("");
   }
-  const rows = all ? procs : procs.filter((p) => p.tty === TTY);
+  const rows = all ? procs : procs.filter(mine);
   if (/f/.test(o) && !/x/.test(o)) return (heads ? "UID          PID    PPID  C STIME TTY          TIME CMD\n" : "") + rows.map((p) => `${short(p.user).padEnd(8)} ${String(p.pid).padStart(7)} ${String(p.ppid).padStart(7)}  0 ${startOf(p.start, now).padEnd(5)} ${p.tty.padEnd(8)} ${hmsOf(p.cpuSec)} ${cmd(p)}\n`).join("");
   if (/x/.test(o)) return (heads ? "    PID TTY      STAT   TIME COMMAND\n" : "") + rows.map((p) => `${String(p.pid).padStart(7)} ${p.tty.padEnd(8)} ${p.stat.padEnd(4)} ${`${Math.floor(p.cpuSec / 60)}:${two2(p.cpuSec % 60)}`.padStart(6)} ${cmd(p)}\n`).join("");
   return (heads ? "    PID TTY          TIME CMD\n" : "") + rows.map((p) => `${String(p.pid).padStart(7)} ${p.tty.padEnd(8)} ${hmsOf(p.cpuSec)} ${comm(p)}\n`).join("");

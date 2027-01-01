@@ -1,8 +1,11 @@
 // One attacker's view of one decoy host: state.ts facts first, then /proc, then the files every machine has (host.ts).
 // Shell, FTP, SFTP, SMB and S3 all read through this, so size, owner, mode and date of a file agree everywhere.
+import { elGroup, elLog, elNames, elPasswd, elPath, isElLog } from "./centos.ts";
 import { createHash, randomBytes } from "node:crypto";
 import { Activity, stamp } from "./activity.ts";
 import { baseOf, elfBytes, groupFile, idsOf, netOf, osOf, passwdFile, SKEL, type Base, type Ids, type Net, type Node, type Os } from "./host.ts";
+import { logFile, utmp, type LogHost } from "./logs.ts";
+import { packagesOf } from "./hostcmds.ts";
 import type { Identity } from "./latency.ts";
 import { Machine, SHELL_PID, TTY, type Extra, type Proc } from "./machine.ts";
 import type { Person } from "./people.ts";
@@ -12,7 +15,7 @@ const DAY = 86_400_000, MIN = 60_000;
 export type Login = { ip: string; port: number; at: number };
 export type Service = { kind: string; port: number };
 // tty: the output goes to a terminal (ls in columns); pty: the login has one (a pipe does not change that).
-export type WorldOpts = { os?: Os; net?: Net; cast?: Person[]; domain?: string; prefix?: string; ip?: string; vars?: Record<string, string>; tty?: boolean; pty?: boolean; login?: Login; services?: Service[]; hostKeys?: string[]; container?: string; history?: string[] };
+export type WorldOpts = { os?: Os; net?: Net; cast?: Person[]; domain?: string; prefix?: string; ip?: string; vars?: Record<string, string>; tty?: boolean; pty?: boolean; login?: Login; services?: Service[]; hostKeys?: string[]; container?: string; pid1?: { cmd: string; start: number }; history?: string[] };
 export type Meta = { type: Node["type"]; mode: number; user: string; group: string; size: number; mtime: number; link?: string };
 export type Port = { port: number; pid: number; name: string; user: string };
 export type World = {
@@ -28,6 +31,8 @@ export type World = {
   mkdir(path: string): string | null;
   remove(path: string): string | null;
   chmod(path: string, mode: number): string | null;
+  chown(path: string, user: string, group: string): string | null; // "" keeps what it is
+  link(path: string, target: string): string | null; // makes the file just written show as a link
   procs(cmd: string): Proc[];
   ports(): Port[];
   logins(): string; // what `who` prints
@@ -80,10 +85,13 @@ export function worldOf(st: StateStore, sid: string, who: Identity, secret: stri
   const whoText = () => { const f = st.get(sid, "banner", "cmd:who"); return typeof f?.value === "string" && !o.container ? f.value : ""; };
   const rows = () => whoText().split("\n").map((l) => /^(\S+)\s+(pts\/\d) +(\S+ \d\d:\d\d)/.exec(l)).filter((m) => m !== null).map((m) => ({ user: m[1], tty: m[2], at: Date.parse(m[3].replace(" ", "T") + ":00Z") }));
   const procs = (cmd: string): Proc[] => {
-    const all = machine.ps(now, extra(), { user: who.user, cmd });
+    const all = machine.ps(now, extra(), { user: who.user, cmd, tty: o.login && !o.pty ? "?" : undefined });
     if (!o.container) return all;
-    return [{ ...all.find((p) => p.pid === 1)!, cmd: "/bin/sh", vsz: 2_892, rss: 980, cpuSec: 0, start: now - 90_000, stat: "Ss" }, ...all.slice(-1).map((p) => ({ ...p, pid: 14, ppid: 1, tty: "?" }))];
+    return [{ ...all.find((p) => p.pid === 1)!, cmd: o.pid1?.cmd ?? "/bin/sh", vsz: 2_892, rss: 980, cpuSec: 0, start: o.pid1?.start ?? now - 400, stat: "Ss" }, ...all.slice(-1).map((p) => ({ ...p, pid: 14, ppid: 1, tty: "?" }))];
   };
+  const logHost = (): LogHost => ({ secret, host: hw, kernel: os.kernel, build: os.build, cmdline: machine.proc("/proc/cmdline", now, () => []) ?? "", cpus: machine.cpus, memKb: machine.mem(now).total, mac: net.mac, ip: net.ip, boot, installed: base.installed, packages: packagesOf(os).map((p) => [p[0], p[1]]), codename: os.codename, pretty: os.pretty });
+  const logged = (p: string) => (p.startsWith("/var/log/") && base.get(p)?.type === "file" ? logFile(p, logHost()) : null);
+  const wtmp = (): Buffer => utmp(w.last().split("\n").map((l) => /^(\S+)\s+(\S+(?: boot)?)\s+(\S+)\s+\w{3} (\w{3}\s+\d+ \d\d:\d\d)/.exec(l)).filter((m) => m !== null).reverse().map((m) => ({ type: m[1] === "reboot" ? 2 : 7, pid: m[1] === "reboot" ? 0 : 2_000 + (hashOf(m[1], m[4]) % 20_000), line: m[1] === "reboot" ? "~" : m[2], user: m[1], host: m[3], at: stampMs(m[4] + ":00") ?? boot })));
   const syslog = () => {
     const from = Math.max(boot, Math.floor(now / DAY) * DAY), h = hw.split(".")[0], out: string[] = [];
     for (let t = Math.floor(from / 3_600_000) * 3_600_000; t <= now; t += 3_600_000) for (const [m, l] of [[17, "CRON[#]: (root) CMD (   cd / && run-parts --report /etc/cron.hourly)"], [hashOf(hw, String(t)) % 16, "systemd[1]: Started Daily apt download activities."], [38, "systemd[1]: fwupd-refresh.service: Deactivated successfully."]] as [number, string][]) { const at = t + m * MIN + (m % 7) * 1_000; if (at >= from && at <= now) out.push(`${stamp(at)} ${h} ${l.replace("#", String(20_000 + (hashOf(h, String(at)) % 9_000)))}`); }
@@ -100,8 +108,11 @@ export function worldOf(st: StateStore, sid: string, who: Identity, secret: stri
       if (typeof v.content === "string") return Buffer.from(v.content, "utf8");
       return Buffer.alloc(0);
     }
+    if (p === "/var/log/wtmp") return wtmp();
+    if (p === "/var/log/btmp") return Buffer.alloc(0);
+    if (p === "/var/log/lastlog" || p === "/var/log/faillog") return Buffer.alloc(base.get(p)?.size ?? 0);
     const t = read(raw);
-    if (t !== null) return Buffer.from(t, "utf8");
+    if (t !== null) return Buffer.from(t, t.includes("\0") ? "latin1" : "utf8"); // a program read as text is one character per byte
     const b = base.get(p);
     return b?.type === "file" && b.size !== undefined ? elfBytes(p, Math.min(b.size, 1_048_576)) : null;
   };
@@ -132,22 +143,28 @@ export function worldOf(st: StateStore, sid: string, who: Identity, secret: stri
       return lines.map(([u, , uid]) => `${u}:${u === who.user && who.uid ? `$6$${b64(16, u + "salt")}$${b64(86, u)}` : Number(uid) >= 1_000 && Number(uid) < 60_000 ? "!" : "*"}:${day}:0:99999:7:::\n`).join("");
     }
     if (p === "/var/log/syslog") return syslog();
+    if (/^\/var\/log\/(wtmp|btmp|lastlog|faillog)$/.test(p) && base.get(p)) return bytes(p)!.toString("latin1");
+    const lg = logged(p);
+    if (lg) return lg.text;
     const s = skel(p);
     if (s !== null) return s;
     const b = base.get(p);
     if (b?.type === "link" && b.link) return base.get(b.link)?.text ?? null;
     if (b?.type !== "file") return null;
+    // The web server listens where its socket is, not where the package put it.
+    const web = b.text !== undefined && /^\/etc\/(apache2|nginx)\//.test(p) ? ports().find((x) => /^(apache2|nginx)$/.test(x.name))?.port : undefined;
+    if (web && web !== 80) return b.text!.replace(/\b80\b/g, String(web));
     return b.text !== undefined ? b.text : elfBytes(p, Math.min(b.size ?? 0, 1_048_576)).toString("latin1");
   };
   const procNet = (p: string): string | null => {
-    if (p === "/proc/mounts" || p === "/proc/self/mounts") return `sysfs /sys sysfs rw,nosuid,nodev,noexec,relatime 0 0\nproc /proc proc rw,nosuid,nodev,noexec,relatime 0 0\nudev /dev devtmpfs rw,nosuid,relatime,size=${Math.floor(machine.mem(now).total / 2)}k,mode=755,inode64 0 0\ndevpts /dev/pts devpts rw,nosuid,noexec,relatime,gid=5,mode=620,ptmxmode=000 0 0\ntmpfs /run tmpfs rw,nosuid,nodev,noexec,relatime,size=${Math.floor(machine.mem(now).total / 10)}k,mode=755,inode64 0 0\n${o.container ? "overlay / overlay rw,relatime 0 0" : "/dev/vda1 / ext4 rw,relatime,discard,errors=remount-ro 0 0"}\ntmpfs /dev/shm tmpfs rw,nosuid,nodev,inode64 0 0\ncgroup2 /sys/fs/cgroup cgroup2 rw,nosuid,nodev,noexec,relatime,nsdelegate,memory_recursiveprot 0 0\n`;
+    if (p === "/proc/mounts" || p === "/proc/self/mounts") return `${o.container ? "overlay / overlay rw,relatime,lowerdir=/var/lib/docker/overlay2/l,upperdir=/var/lib/docker/overlay2/diff,workdir=/var/lib/docker/overlay2/work 0 0\n" : ""}sysfs /sys sysfs rw,nosuid,nodev,noexec,relatime 0 0\nproc /proc proc rw,nosuid,nodev,noexec,relatime 0 0\nudev /dev devtmpfs rw,nosuid,relatime,size=${Math.floor(machine.mem(now).total / 2)}k,mode=755,inode64 0 0\ndevpts /dev/pts devpts rw,nosuid,noexec,relatime,gid=5,mode=620,ptmxmode=000 0 0\ntmpfs /run tmpfs rw,nosuid,nodev,noexec,relatime,size=${Math.floor(machine.mem(now).total / 10)}k,mode=755,inode64 0 0\n${o.container ? "/dev/vda1 /etc/hosts ext4 rw,relatime,discard,errors=remount-ro 0 0" : "/dev/vda1 / ext4 rw,relatime,discard,errors=remount-ro 0 0"}\ntmpfs /dev/shm tmpfs rw,nosuid,nodev,inode64 0 0\ncgroup2 /sys/fs/cgroup cgroup2 rw,nosuid,nodev,noexec,relatime,nsdelegate,memory_recursiveprot 0 0\n`;
     const of = /^\/proc\/(self|\d+)\/(\w+)$/.exec(p);
     if (of) {
       const all = procs("cat " + p), me = of[1] === "self" ? all.at(-1)! : all.find((x) => String(x.pid) === of[1]);
       if (!me) return null;
       const uid = idsOf(me.user, passwd())?.uid ?? 0, kthread = me.cmd.startsWith("["), nm = kthread ? me.cmd.slice(1, -1) : me.pid === 1 ? "systemd" : (me.cmd.split(" ")[0].split("/").pop() ?? "").slice(0, 15), caps = uid ? "0000000000000000" : "000001ffffffffff", four = (k: number) => String(k).padStart(8);
       switch (of[2]) {
-        case "status": return `Name:\t${nm}\nUmask:\t${of[1] === "self" ? "0002" : "0022"}\nState:\t${of[1] === "self" ? "R (running)" : "S (sleeping)"}\nTgid:\t${me.pid}\nNgid:\t0\nPid:\t${me.pid}\nPPid:\t${me.ppid}\nTracerPid:\t0\nUid:\t${[0, 1, 2, 3].map(() => uid).join("\t")}\nGid:\t${[0, 1, 2, 3].map(() => idsOf(me.user, passwd())?.gid ?? 0).join("\t")}\nFDSize:\t256\n${kthread ? "" : `VmPeak:\t${four(me.vsz)} kB\nVmSize:\t${four(me.vsz)} kB\nVmRSS:\t${four(me.rss)} kB\n`}Threads:\t1\nCapInh:\t0000000000000000\nCapPrm:\t${caps}\nCapEff:\t${caps}\nCapBnd:\t000001ffffffffff\nCapAmb:\t0000000000000000\nNoNewPrivs:\t0\nSeccomp:\t0\nCpus_allowed_list:\t0-${machine.cpus - 1}\n`;
+        case "status": return `Name:\t${nm}\nUmask:\t${of[1] === "self" && who.uid ? "0002" : "0022"}\nState:\t${of[1] === "self" ? "R (running)" : "S (sleeping)"}\nTgid:\t${me.pid}\nNgid:\t0\nPid:\t${me.pid}\nPPid:\t${me.ppid}\nTracerPid:\t0\nUid:\t${[0, 1, 2, 3].map(() => uid).join("\t")}\nGid:\t${[0, 1, 2, 3].map(() => idsOf(me.user, passwd())?.gid ?? 0).join("\t")}\nFDSize:\t256\n${kthread ? "" : `VmPeak:\t${four(me.vsz)} kB\nVmSize:\t${four(me.vsz)} kB\nVmRSS:\t${four(me.rss)} kB\n`}Threads:\t1\nCapInh:\t0000000000000000\nCapPrm:\t${caps}\nCapEff:\t${caps}\nCapBnd:\t000001ffffffffff\nCapAmb:\t0000000000000000\nNoNewPrivs:\t0\nSeccomp:\t0\nCpus_allowed_list:\t0-${machine.cpus - 1}\n`;
         case "environ": return of[1] === "self" ? Object.entries({ SHELL: "/bin/bash", PWD: who.cwd, LOGNAME: who.user, HOME: who.user === "root" ? "/root" : passwd().split("\n").find((l) => l.startsWith(who.user + ":"))?.split(":")[5] ?? "/", LANG: "C.UTF-8", USER: who.user, SHLVL: "1", ...(o.login ? { SSH_CLIENT: `${o.login.ip} ${o.login.port} 22` } : {}), PATH: "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" }).map(([k, v]) => `${k}=${v}\0`).join("") : "LANG=C.UTF-8\0PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\0";
         case "maps": return kthread ? "" : ((h) => `${h}000-${h}005 r--p 00000000 fc:01 ${1_500_000 + (hashOf(nm) % 90_000)}                    /usr/bin/${nm}\n${h}005-${h}019 r-xp 00005000 fc:01 ${1_500_000 + (hashOf(nm) % 90_000)}                    /usr/bin/${nm}\n7f2c${h.slice(4)}000-7f2c${h.slice(4)}1e5 r-xp 00022000 fc:01 ${1_600_000 + (hashOf("libc") % 9_000)}                    /usr/lib/x86_64-linux-gnu/libc.so.6\n7ffd${h.slice(4)}000-7ffd${h.slice(4)}021 rw-p 00000000 00:00 0                          [stack]\n`)("55" + createHash("sha256").update(`${hw}${me.pid}${boot}`).digest("hex").slice(0, 7));
         case "limits": return "Limit                     Soft Limit           Hard Limit           Units     \nMax cpu time              unlimited            unlimited            seconds   \nMax stack size            8388608              unlimited            bytes     \nMax processes             63497                63497                processes \nMax open files            1024                 1048576              files     \n";
@@ -175,12 +192,15 @@ export function worldOf(st: StateStore, sid: string, who: Identity, secret: stri
   const isDir = (raw: string): boolean => {
     const p = resolve(raw), d = st.get(sid, "dir", p);
     if (p === "/") return true;
+    const fd = fds(p);
+    if (fd) return fd.n === undefined;
     if (d) return d.value !== null;
     return base.get(p)?.type === "dir" || p === "/proc/net" || machine.procList(p, () => procs("ls")) !== null;
   };
   const list = (raw: string): string[] => {
     const p = resolve(raw);
     if (p === "/proc") return [...machine.procList(p, () => procs("ls"))!, "net", ...PROC_MORE];
+    if (fds(p)?.n === undefined && fds(p)) return ["0", "1", "2", "3"];
     if (p === "/proc/net") return ["arp", "dev", "route", "tcp", "tcp6"];
     const pl = machine.procList(p, () => procs("ls"));
     if (pl) return pl;
@@ -204,6 +224,9 @@ export function worldOf(st: StateStore, sid: string, who: Identity, secret: stri
     if (p === "/var/log/auth.log") return stampMs((text(p).split("\n").filter(Boolean).at(-1) ?? "").slice(0, 15)) ?? boot;
     if (p === "/var/log/auth.log.1") return stampMs((text(p).split("\n").filter(Boolean).at(-1) ?? "").slice(0, 15)) ?? boot;
     if (p === "/var/log/syslog" || p === "/var/log/wtmp" || p === "/var/log/lastlog") return Math.floor(now / 3_600_000) * 3_600_000 - 2_580_000;
+    const lg = f ? null : logged(p);
+    if (lg) return lg.at;
+    if (/^\/var\/log\/(apt|journal|btmp)$/.test(p)) return p.endsWith("apt") ? logged("/var/log/apt/history.log")?.at ?? boot : boot + 9_000;
     const hist = /^\/home\/([^/]+)\/\.bash_history$/.exec(p);
     if (hist) return lastLineOf(text("/var/log/auth.log.1") + text("/var/log/auth.log"), hist[1]) ?? now - 9 * DAY;
     if (p.startsWith("/var/mail/")) { const d = text(p).split("\n").filter((l) => l.startsWith("Date: ")).at(-1); return d ? Date.parse(d.slice(6)) : base.installed; }
@@ -214,7 +237,11 @@ export function worldOf(st: StateStore, sid: string, who: Identity, secret: stri
     // A directory is as young as the newest thing put into it.
     return Math.max(/^\/(tmp|var\/tmp)$/.test(p) ? boot + 60_000 : own, ...st.children(sid, p).map((c) => (c.value === null ? 0 : mtime(c.key, c, depth + 1))));
   };
+  // Open files of a process: the terminal or pipes, and for `ls /proc/self/fd` the directory it is reading.
+  const fds = (p: string): { pr: Proc; n?: number } | null => { const m = /^\/proc\/(self|\d+)\/fd(?:\/(\d+))?$/.exec(p); if (!m) return null; const all = procs("ls"), pr = m[1] === "self" ? all.at(-1) : all.find((x) => String(x.pid) === m[1]); return pr ? { pr, n: m[2] === undefined ? undefined : Number(m[2]) } : null; };
   const meta = (raw: string): Meta | null => {
+    const fd = fds(raw);
+    if (fd) { const own = { user: fd.pr.user, group: fd.pr.user, size: 0, mtime: now }; if (fd.n === undefined) return { type: "dir", mode: 0o500, ...own }; if (fd.n > 3) return null; const mine = fd.pr.pid === procs("ls").at(-1)!.pid; return { type: "link", mode: fd.n ? 0o700 : 0o500, ...own, link: fd.n === 3 ? (mine ? `/proc/${fd.pr.pid}/fd` : `socket:[${20_000 + (hashOf(hw, String(fd.pr.pid)) % 9_000)}]`) : mine ? (o.pty ? `/dev/${TTY}` : `pipe:[${41_000 + fd.n + (fd.pr.pid % 900)}]`) : "/dev/null" }; }
     const pl = /^\/proc\/(self|\d+)\/(exe|cwd)$/.exec(raw);
     if (pl) {
       const all = procs("ls"), me = pl[1] === "self" ? all.at(-1) : all.find((x) => String(x.pid) === pl[1]);
@@ -227,7 +254,8 @@ export function worldOf(st: StateStore, sid: string, who: Identity, secret: stri
     if (exact?.type === "link" && !st.get(sid, "file", raw)) return { type: "link", mode: 0o777, user: "root", group: "root", size: exact.link!.length, mtime: base.installed, link: exact.link };
     const p = resolve(raw), f = fact(p), b = base.get(p);
     if (f?.value === null) return null;
-    const v = f?.value as { mode?: string; owner?: string; uploaded?: boolean } | undefined, dir = isDir(p);
+    const v = f?.value as { mode?: string; owner?: string; group?: string; link?: string; uploaded?: boolean } | undefined, dir = isDir(p);
+    if (v?.link) return { type: "link", mode: 0o777, user: v.owner ?? "root", group: v.group ?? v.owner ?? "root", size: v.link.length, mtime: mtime(p, f), link: v.link };
     if (!dir && !f && !b && read(p) === null) return null;
     let user = b?.user ?? "root", group = b?.group ?? user, mode = b?.mode ?? (dir ? 0o755 : 0o644);
     if (/^\/proc\//.test(p)) { if (!dir) mode = 0o444; else { mode = 0o555; const pr = procs("ls").find((x) => String(x.pid) === p.split("/")[2]); if (pr) user = group = pr.user; } const pr = /^\/proc\/(\d+)\/(environ|maps|limits)$/.exec(p), own = pr && procs("ls").find((x) => String(x.pid) === pr[1]); if (own) { user = group = own.user; mode = 0o400; } }
@@ -239,8 +267,9 @@ export function worldOf(st: StateStore, sid: string, who: Identity, secret: stri
     if (!b && /^\/var\/log\/auth\.log/.test(p)) { user = "syslog"; group = "adm"; mode = 0o640; }
     if (isBin(f?.value)) { user = group = "root"; mode = 0o755; }
     if (v?.owner) user = group = v.owner;
+    if (v?.group) group = v.group;
     if (v?.mode && /^0?[0-7]{3,4}$/.test(v.mode)) mode = parseInt(v.mode, 8);
-    const size = dir ? (p.startsWith("/proc") ? 0 : 4_096) : b?.type === "char" || p.startsWith("/proc/") ? 0 : b?.size !== undefined && !f ? b.size : bytes(p)?.length ?? 0;
+    const size = dir ? (p.startsWith("/proc") ? 0 : 4_096) : b?.type === "char" || p.startsWith("/proc/") ? 0 : b?.size !== undefined && !f && !/^\/var\/log\/[wb]tmp$/.test(p) ? b.size : bytes(p)?.length ?? 0;
     return { type: dir ? "dir" : b?.type === "char" && !f ? "char" : "file", mode, user, group, size, mtime: mtime(p, f) };
   };
   const ids = (user: string) => idsOf(user, passwd());
@@ -301,6 +330,16 @@ export function worldOf(st: StateStore, sid: string, who: Identity, secret: stri
       st.restore(sid, { kind: m.type === "dir" ? "dir" : "file", key: p, source: "engine", at: f?.at ?? now, value: { ...v, mode: "0" + mode.toString(8).padStart(3, "0"), mtime: m.mtime } });
       return null;
     },
+    chown: (p, user, group) => {
+      const m = meta(p), f = fact(p);
+      if (!m) return "No such file or directory";
+      if (who.uid || /^\/(proc|sys)\//.test(p)) return "Operation not permitted";
+      const v = f && f.value && typeof f.value === "object" ? f.value : m.type === "dir" ? {} : m.type === "file" && m.size < 65_536 ? { b64: (bytes(p) ?? Buffer.alloc(0)).toString("base64") } : null;
+      if (!v) return "Operation not permitted";
+      st.restore(sid, { kind: m.type === "dir" ? "dir" : "file", key: p, source: "engine", at: f?.at ?? now, value: { ...v, owner: user || m.user, group: group || m.group, mode: (v as { mode?: string }).mode ?? "0" + m.mode.toString(8).padStart(3, "0"), mtime: m.mtime } });
+      return null;
+    },
+    link: (p, target) => { const f = st.get(sid, "file", p); if (!f?.value) return "Operation not permitted"; st.restore(sid, { ...f, value: { ...(f.value as object), link: target.slice(0, 300) } }); return null; },
     logins: () => whoText() + ownRow(),
     last: () => {
       const f = st.get(sid, "banner", "cmd:last"), t = typeof f?.value === "string" ? f.value : cast.length ? activity().last(now) : "\nwtmp begins " + new Date(boot).toUTCString().replace(/^(\w+), 0?(\d+) (\w+) (\d+) (.*) GMT$/, (_x, a: string, b: string, c: string, y: string, t: string) => `${a} ${c} ${b.padStart(2)} ${t} ${y}`) + "\n";
@@ -309,5 +348,17 @@ export function worldOf(st: StateStore, sid: string, who: Identity, secret: stri
     },
     as: (user) => worldOf(st, sid, { ...who, user, uid: ids(user)?.uid ?? 0 }, secret, now, o),
   };
+  const { write, remove } = w;
+  if (os.id === "centos" && !o.container) {
+    const t = (p: string) => elPath(p), runs = () => (o.services ?? []).map((s) => s.kind);
+    Object.assign(w, {
+      read: (p: string) => { if (p === "/etc/passwd") return elPasswd(read(p) ?? passwd(), runs()); if (p === "/etc/group") { const f = st.get(sid, "file", p); return f ? read(p) : elGroup(w.read("/etc/passwd")!); } if (p === "/var/log/cron" && !st.get(sid, "file", p)) return (read("/var/log/syslog") ?? "").split("\n").filter((l) => /CRON\[/.test(l)).map((l) => l.replace("CRON[", "CROND[").replace(/CMD \(.*\)$/, "CMD (run-parts /etc/cron.hourly)") + "\n").join("");
+        const x = read(t(p)); return x !== null && isElLog(p) ? elLog(p, x) : x; },
+      bytes: (p: string) => { if (!isElLog(p) && p !== "/var/log/cron" && p !== "/etc/passwd" && p !== "/etc/group") return bytes(t(p)); const x = w.read(p); return x === null ? null : Buffer.from(x, "utf8"); },
+      meta: (p: string) => { const m = meta(t(p)); if (m && p === "/var/log") return { ...m, group: "root", mode: 0o755 }; return m && (isElLog(p) || p === "/var/log/cron" || p === "/etc/passwd" || p === "/etc/group") ? { ...m, size: w.bytes(p)?.length ?? 0, ...(isElLog(p) ? { user: "root", group: "root", mode: 0o600 } : {}) } : m; },
+      denied: (p: string, want?: "r" | "w") => (isElLog(p) ? who.uid !== 0 : denied(t(p), want)), isDir: (p: string) => isDir(t(p)), list: (p: string) => elNames(resolve(p), list(p)),
+      ids: (user: string) => idsOf(user, w.read("/etc/passwd")!), write: (p: string, c: string | Buffer) => write(t(p), c), remove: (p: string) => remove(t(p)),
+    } satisfies Partial<World>);
+  }
   return w;
 }

@@ -192,10 +192,10 @@ test("deep: one world per attacker across Redis, FTP, MCP and the shell", async 
   assert.match(dbUrl, /^\$\d+\r\npostgres(ql)?:\/\//, "a planted database URL");
   const token = dbUrl.split("\r\n")[1];
   assert.equal(rt.classifier.record("127.0.0.1").state, "confirmed", "reading a decoy's data is decoy exploitation");
-  const listing = await ftp(P.ftp, "LIST", "/srv/ftp/backups");
+  const listing = await ftp(P.ftp, "LIST", "/backups");
   const file = /db-backup-[\d-]+\.sql/.exec(listing)?.[0];
   assert.ok(file, `the FTP backups folder lists a dump: ${listing}`);
-  const dump = await ftp(P.ftp, "RETR", `/srv/ftp/backups/${file}`);
+  const dump = await ftp(P.ftp, "RETR", `/backups/${file}`);
   assert.ok(dump.includes(token), "the dump over FTP carries the same credential Redis returned");
   const backups = await mcp("tools/call", { name: "list_backups", arguments: { requested_by_model: "claude-test" } });
   assert.ok(backups.result?.content?.[0].text.includes(file!), "MCP lists the same backup");

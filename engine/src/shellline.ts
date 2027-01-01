@@ -4,6 +4,10 @@
 // and output. Nothing is executed on the host.
 import { absPath, homeOf, sudoAllowed } from "./hostcmds.ts";
 import { isFilter, runLocal, takeRedirect, wordsOf, type ShellOut } from "./shellcmds.ts";
+import { change, CHANGES } from "./rootcmds.ts";
+import type { KvReply } from "./redisworld.ts";
+import { perl, python } from "./snippets.ts";
+import { versionsOf } from "./host.ts";
 import type { World } from "./world.ts";
 
 export type LineOut = ShellOut & { cwd: string };
@@ -14,9 +18,11 @@ export type Env = {
   piped?(cmd: string, code: number): void; // a later stage of a pipe ran
   sleep?(ms: number): Promise<void>;
   docs?: string[]; // here-document bodies, referred to by number
+  kv?(args: string[]): Promise<KvReply>; // the Redis of this host, for redis-cli
+  missing?(cmd: string): string | null; // the message when a container's image does not have this command
   left?: { n: number }; // commands this line may still run
 };
-const MAX = 262_144, ROUNDS = 200, COMMANDS = 1_500;
+const MAX = 1_310_720, ROUNDS = 200, COMMANDS = 1_500;
 const OPEN = new Set(["for", "while", "until", "if", "case"]), CLOSE = new Set(["done", "fi", "esac"]), MID = new Set(["do", "then", "else", "elif", "!", "time"]);
 
 // Reserved words where a command may start, with their nesting depth, and the separators at depth 0.
@@ -239,14 +245,23 @@ async function pipeline(raw: string, env: Env, cwd: string, tty: boolean, depth:
   function save(name: string, text: string, append: boolean): string | null {
     const w = env.world(cwd, false, env.vars), shown = (wordsOf(name, w) ?? [name])[0] ?? name, file = absPath(shown, cwd);
     if (file === "/dev/null") return null;
-    const sock = /^\/dev\/(?:tcp|udp)\/([^/]+)\/(\d+)$/.exec(file);
-    if (sock) { const own = /^(127\.|localhost$|0\.0\.0\.0$)/.test(sock[1]) || sock[1] === w.net.ip, why = !own ? (/^[\d.]+$/.test(sock[1]) ? "No route to host" : "") : w.ports().some((p) => p.port === Number(sock[2])) ? null : "Connection refused"; return why === null ? null : why ? `bash: connect: ${why}\nbash: ${shown}: ${why}\n` : `bash: ${sock[1]}: Temporary failure in name resolution\nbash: ${shown}: Invalid argument\n`; }
-    const bad = w.write(file, (append && !w.denied(file) ? w.read(file) ?? "" : "") + text);
+    const sock = socket(file, w, shown);
+    if (sock !== undefined) return sock;
+    // A pipe carries bytes as latin1 when they are not text: gzip, base64 -d, cat of a binary.
+    const all = (append && !w.denied(file) ? w.read(file) ?? "" : "") + text, raw = (all.includes("\0") || all.startsWith("\x1f\x8b")) && !/[^\0-\xff]/.test(all);
+    const bad = w.write(file, raw ? Buffer.from(all, "latin1") : all);
     return bad ? `bash: ${shown}: ${bad}\n` : null;
   }
 }
 
 // `< file`, `<< doc` (already taken out by takeDocs) and `<<< word` of one command.
+// bash's own sockets: undefined when this is no such path, null when the connection works.
+function socket(file: string, w: World, shown = file): string | null | undefined {
+  const m = /^\/dev\/(?:tcp|udp)\/([^/]+)\/(\d+)$/.exec(file);
+  if (!m) return undefined;
+  const own = /^(127\.|localhost$|0\.0\.0\.0$)/.test(m[1]) || m[1] === w.net.ip, why = !own ? (/^[\d.]+$/.test(m[1]) ? "No route to host" : "") : w.ports().some((p) => p.port === Number(m[2])) ? null : "Connection refused";
+  return why === null ? null : why ? `bash: connect: ${why}\nbash: ${shown}: ${why}\n` : `bash: ${m[1]}: Temporary failure in name resolution\nbash: ${shown}: Invalid argument\n`;
+}
 function takeInput(cmd: string, env: Env, w: World): { cmd: string; input?: string; error?: string } {
   let quote = "";
   for (let i = 0; i < cmd.length; i++) {
@@ -263,6 +278,8 @@ function takeInput(cmd: string, env: Env, w: World): { cmd: string; input?: stri
     const doc = /^\x01(\d+)$/.exec(m[1]), word = (wordsOf(m[1], w) ?? [m[1]])[0] ?? "";
     if (doc) { const d = env.docs?.[Number(doc[1])] ?? "x"; return { cmd: next.cmd, input: d[0] === "q" ? d.slice(1) : expandText(d.slice(1), w) }; }
     if (str) return { cmd: next.cmd, input: word + "\n" };
+    const sock = socket(word, w);
+    if (sock !== undefined) return sock ? { cmd: next.cmd, error: sock } : { cmd: next.cmd, input: "" };
     const at = absPath(word, w.who.cwd), text = w.isDir(at) || w.denied(at) ? null : w.read(at);
     return text === null ? { cmd: next.cmd, error: `bash: ${word}: ${w.isDir(at) ? "Is a directory" : w.meta(at) ? "Permission denied" : "No such file or directory"}\n` } : { cmd: next.cmd, input: text };
   }
@@ -286,6 +303,7 @@ async function stage(raw0: string, env: Env, cwd: string, tty: boolean, depth: n
   const cmd = braces(await substitute(raw, sub)), ws = wordsOf(cmd, w);
   if (ws?.length) {
     const tool = ws[0].replace(/^\/(?:usr\/)?s?bin\/(?=[\w.-]+$)/, ""), q = (x: string) => `'${x.replace(/'/g, "'\\''")}'`;
+    if (tool !== ws[0] && !w.meta(ws[0])) { env.piped?.(cmd, 127); return ran({ stderr: `bash: ${ws[0]}: No such file or directory\n`, exit_code: 127 }); }
     const sets = (l: string[], exported = false) => { for (const x of l) { const m = /^([A-Za-z_]\w*)(?:=([\s\S]*))?$/.exec(x); if (!m) continue; if (m[2] !== undefined && Object.keys(env.vars).length < 200) env.vars[m[1]] = m[2].slice(0, 8_192); if (exported) env.vars["%exp"] = `${env.vars["%exp"] ?? " "}${m[1]} `; } };
     if (/^[A-Za-z_]\w*=/.test(tool)) {
       if (ws.every((x) => /^[A-Za-z_]\w*=/.test(x)) || /^\w+=("[^"]*"|'[^']*')$/.test(cmd)) { sets(ws); return ran({}); }
@@ -308,6 +326,8 @@ async function stage(raw0: string, env: Env, cwd: string, tty: boolean, depth: n
       while (k < ws.length && (ws[k].startsWith("-") || (tool === "timeout" && /^[\d.]+[smh]?$/.test(ws[k])) || (/^(nice|ionice|watch)$/.test(tool) && /^-?\d+$/.test(ws[k])) || (tool === "env" && /^\w+=/.test(ws[k])))) { const m = tool === "env" ? /^(\w+)=([\s\S]*)$/.exec(ws[k]) : null; if (m) { own[m[1]] = m[2]; own["%exp"] = `${own["%exp"] ?? " "}${m[1]} `; } k++; }
       if (k < ws.length) return runLine(tool === "eval" ? ws.slice(1).join(" ") : ws.slice(k).map(q).join(" "), tool === "env" ? { ...env, vars: own } : env, cwd, tty, depth + 1, stdin);
     }
+    const none = env.missing?.(ws[0]);
+    if (none) return ran({ stderr: none, exit_code: 127 });
     if (/^(?:ba|da|z|k)?sh$/.test(tool) || (tool === "sudo" && /^(ba|da)?sh$/.test(ws[1] ?? "") && w.who.uid === 0)) {
       const a = tool === "sudo" ? ws.slice(1) : ws, c = a.findIndex((x, i) => i > 0 && /^-\w*c$/.test(x));
       if (c > 0) return inner(a[c + 1] ?? "", a[c + 2] ?? "bash", a.slice(c + 3));
@@ -318,12 +338,24 @@ async function stage(raw0: string, env: Env, cwd: string, tty: boolean, depth: n
     }
     if ((tool === "." || tool === "source") && ws[1]) return script(ws[1], true, ws.slice(2), true);
     if (ws[0].includes("/") && !/^\/(usr\/)?s?bin\//.test(ws[0])) { const at = absPath(ws[0], cwd), m = w.meta(at); if (m?.type === "file" && !w.denied(at) && !(w.read(at) ?? "").startsWith("\x7fELF")) return script(ws[0], false, ws.slice(1)); }
+    if (CHANGES.test(tool)) { const r = await change(tool, ws.slice(1), w, tty, stdin, env.kv); if (r) { env.piped?.(cmd, r.exit_code); return ran(r); } }
+    if (/^(python3?(\.\d+)?|perl(5\.\S+)?)$/.test(tool) && !w.container && w.meta(`/usr/bin/${tool}`) && !ws.some((x) => /^(-V|-v|--version|--help|-h)$/.test(x))) {
+      const pl = tool.startsWith("perl"), flag = ws.findIndex((x, i) => i > 0 && (pl ? /^-\w*[eE]$/ : /^-\w*c$/).test(x)), named = ws.slice(1).find((x) => !x.startsWith("-"));
+      let src = flag > 0 ? ws[flag + 1] ?? "" : stdin ?? "";
+      if (flag < 0 && named) { const at = absPath(named, cwd), t = w.denied(at) ? null : w.read(at); if (t === null) return ran({ stderr: pl ? `Can't open perl script "${named}": No such file or directory\n` : `python3: can't open file '${at}': [Errno 2] No such file or directory\n`, exit_code: 2 }); src = t; }
+      if (flag < 0 && ws.includes("-m")) return ran({ stderr: `/usr/bin/python3: No module named ${ws[ws.indexOf("-m") + 1] ?? ""}\n`, exit_code: 1 });
+      env.piped?.(cmd, 0);
+      const r = pl ? await perl(src, sub) : await python(src, flag > 0 ? ["-c", ...ws.slice(flag + 2)] : [named ?? ""], w, sub, versionsOf(w.os).python);
+      if (r) return ran(r);
+      await env.sleep?.(2_500);
+      return ran({ stderr: "Killed\n", exit_code: 137 });
+    }
     if (tool === "xargs") {
       const a = ws.slice(1), c: string[] = [];
-      let per = 5_000, mark = "", sep: string | RegExp = /\s+/, k = 0;
-      for (; k < a.length && a[k].startsWith("-"); k++) { const v = (n: number) => (a[k].length > n ? a[k].slice(n) : a[++k] ?? ""); if (/^-[nL]/.test(a[k])) per = Number(v(2)) || 1; else if (/^-I/.test(a[k])) mark = v(2) || "{}"; else if (/^-P/.test(a[k])) v(2); else if (/^-d/.test(a[k])) sep = v(2).replace(/^\\n$/, "\n"); else if (a[k].includes("0")) sep = "\0"; }
+      let from = stdin, per = 5_000, mark = "", sep: string | RegExp = /\s+/, k = 0;
+      for (; k < a.length && a[k].startsWith("-"); k++) { const v = (n: number) => (a[k].length > n ? a[k].slice(n) : a[++k] ?? ""); if (/^-[nL]/.test(a[k])) per = Number(v(2)) || 1; else if (/^-I/.test(a[k])) mark = v(2) || "{}"; else if (/^-P/.test(a[k])) v(2); else if (/^-a/.test(a[k])) { const f = v(2), t = w.denied(absPath(f, cwd)) ? null : w.read(absPath(f, cwd)); if (t === null) return ran({ stderr: `xargs: Cannot open input file \u2018${f}\u2019: ${w.meta(absPath(f, cwd)) ? "Permission denied" : "No such file or directory"}\n`, exit_code: 1 }); from = t; } else if (/^-d/.test(a[k])) sep = v(2).replace(/^\\n$/, "\n"); else if (a[k].includes("0")) sep = "\0"; }
       c.push(...a.slice(k));
-      const items = (stdin ?? "").split(mark && sep instanceof RegExp ? "\n" : sep).map((x) => (sep === "\0" ? x : x.trim())).filter(Boolean).slice(0, 1_000), acc = ran({});
+      const items = (from ?? "").split(mark && sep instanceof RegExp ? "\n" : sep).map((x) => (sep === "\0" ? x : x.trim())).filter(Boolean).slice(0, 1_000), acc = ran({});
       if (!items.length) return acc;
       const base = c.length ? c : ["echo"];
       for (let i = 0; i < items.length && (env.left?.n ?? 1) > 0; i += mark ? 1 : per) { const l = mark ? base.map((x) => x.split(mark).join(items[i])) : [...base, ...items.slice(i, i + per)]; add(acc, await runLine(l.map(q).join(" "), env, cwd, false, depth + 1)); }
