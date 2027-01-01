@@ -13,6 +13,7 @@ import { CONTENT_TYPE, DRIP_FORMATS, drip, type DripFormat } from "./drip.ts";
 import { herring, type HerringKind } from "./redherring.ts";
 import { LlmGate } from "./gate.ts";
 import { PivotDetector } from "./pivot.ts";
+import { runLocal, worldOf } from "./shellcmds.ts";
 import { emulate, type LlmClient } from "./emulator.ts";
 import { Mutator, type Persona } from "./mutation.ts";
 import { SessionEngine, type NodeSpec } from "./session.ts";
@@ -99,7 +100,7 @@ export function validateEngineConfig(c: unknown): string[] {
   return errs.concat(validateCast(x.cast, x.template.domains));
 }
 
-export function createEngine(initial: EngineConfig, deps: { sandbox?: Sandbox; llm?: LlmClient; llmFor?: (nodeId: string) => LlmClient | undefined; onEvent?: (e: EngineEvent) => void } = {}): Engine {
+export function createEngine(initial: EngineConfig, deps: { now?: () => number; sandbox?: Sandbox; llm?: LlmClient; llmFor?: (nodeId: string) => LlmClient | undefined; onEvent?: (e: EngineEvent) => void } = {}): Engine {
   let cfg = initial;
   const errs = validateEngineConfig(cfg);
   if (errs.length) throw new Error("invalid engine configuration: " + errs.join("; "));
@@ -120,6 +121,7 @@ export function createEngine(initial: EngineConfig, deps: { sandbox?: Sandbox; l
   const emit = (e: { event: string; client: string; fp: string; state: string; path: string; [k: string]: unknown }) =>
     deps.onEvent?.({ ts: new Date().toISOString(), atlas: ATLAS[e.event], ...e });
   const sessions = new SessionEngine({
+    now: deps.now,
     state, mutator, pivots, hydrator: h, template: cfg.template, personas: cfg.personas, secret: cfg.secret, base: cfg.identity,
     maxTokens: cfg.llm.maxTokens, llmFor: deps.llmFor ?? (() => deps.llm), emit, sleep,
     cast, sandbox: deps.sandbox ?? new Sandbox(), mails: (sid) => resets.mails(sid.slice(sid.indexOf("|") + 1)), // session ids are "<node>|<client>"
@@ -281,7 +283,7 @@ export function createEngine(initial: EngineConfig, deps: { sandbox?: Sandbox; l
       }
       const t0 = Date.now();
       const r = await emulate(
-        { llm: deps.llm, state, gate, pivots, secret: cfg.secret, domains: cfg.template.domains, decoyIpPrefix: cfg.template.decoyIpPrefix, who: cfg.identity, persona: persona.title, maxTokens: cfg.llm.maxTokens },
+        { llm: deps.llm, state, gate, pivots, secret: cfg.secret, domains: cfg.template.domains, decoyIpPrefix: cfg.template.decoyIpPrefix, who: cfg.identity, persona: persona.title, maxTokens: cfg.llm.maxTokens, local: (c) => runLocal(c, worldOf(state, client, cfg.identity, cfg.secret, (deps.now ?? Date.now)())) },
         client, cmd, cstate,
       );
       const spent = Date.now() - t0;

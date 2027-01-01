@@ -3,6 +3,7 @@
 // history is there when an attacker arrives, new lines appear while it stays, and a line that was once
 // shown never changes. Logs rotate weekly like logrotate, which is why old lines may move to `.1`.
 import { rngFor } from "./rng.ts";
+import { bootLine, Machine } from "./machine.ts";
 import type { Habit, Person } from "./people.ts";
 import type { StateStore } from "./state.ts";
 
@@ -36,9 +37,10 @@ export class Activity {
   private readonly host: string;
   private readonly cast: Person[];
   private readonly ipPrefix: string;
+  private readonly kernel: string;
 
-  constructor(o: { secret: string; host: string; cast: Person[]; ipPrefix: string }) {
-    this.secret = o.secret; this.host = o.host; this.cast = o.cast; this.ipPrefix = o.ipPrefix;
+  constructor(o: { secret: string; host: string; cast: Person[]; ipPrefix: string; kernel?: string }) {
+    this.secret = o.secret; this.host = o.host; this.cast = o.cast; this.ipPrefix = o.ipPrefix; this.kernel = o.kernel ?? "";
   }
 
   // One person's logins and commands on one UTC day.
@@ -98,12 +100,16 @@ export class Activity {
   }
 
   last(now: number): string {
-    const rows = this.logins(now - 10 * DAY, now).reverse().slice(0, 40).map((l) => {
+    const logins = this.logins(now - 10 * DAY, now).reverse().slice(0, 40);
+    const rows = logins.map((l) => {
       const t = new Date(l.from);
       const when = `${WD[t.getUTCDay()]} ${MO[t.getUTCMonth()]} ${String(t.getUTCDate()).padStart(2)} ${hm(l.from)}`;
       const dur = Math.floor((l.to - l.from) / MIN);
       return `${l.user.padEnd(8)} ${l.tty.padEnd(12)} ${l.ip.padEnd(16)} ${when}${l.to > now ? "   still logged in" : ` - ${hm(l.to)}  (${String(Math.floor(dur / 60)).padStart(2, "0")}:${String(dur % 60).padStart(2, "0")})`}`;
     });
+    // A recent reboot belongs in this list, or `last` contradicts `uptime`.
+    const boot = this.kernel ? new Machine(this.secret, this.host, this.kernel).boot(now) : 0, older = logins.findIndex((l) => l.from < boot);
+    if (boot > now - 10 * DAY) rows.splice(older < 0 ? rows.length : older, 0, bootLine(boot, this.kernel));
     return rows.concat("", `wtmp begins ${new Date(weekStart(now) - 21 * DAY).toUTCString().replace(/^(\w+), (\d+) (\w+) (\d+) (.*) GMT$/, "$1 $3 $2 $5 $4")}`).join("\n") + "\n";
   }
 

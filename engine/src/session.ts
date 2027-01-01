@@ -21,7 +21,7 @@ import type { Template } from "./schema.ts";
 import { Activity, refreshWorld, type Mail } from "./activity.ts";
 import { auditExec, auditFile } from "./audit.ts";
 import type { Person } from "./people.ts";
-import { isFilter, runLocal, splitPipeline, takeRedirect, type World } from "./shellcmds.ts";
+import { isFilter, runLocal, splitPipeline, takeRedirect, worldOf, type World } from "./shellcmds.ts";
 import type { HandOff, Sandbox } from "./sandbox.ts";
 
 export type NodeLlm = { enabled: boolean; max_calls_per_attacker_hour: number; tokens_per_hour: number; usd_per_day: number; usd_per_1k_tokens: number };
@@ -109,7 +109,7 @@ export class SessionEngine {
     const mails = this.d.mails?.(sid) ?? [], last = this.live.get(sid);
     if (last && now - last.at < 60_000 && last.mails === mails.length) return;
     this.live.set(sid, { at: now, mails: mails.length });
-    const a = new Activity({ secret: this.d.secret, host: who.host, cast: this.d.cast, ipPrefix: this.d.template.decoyIpPrefix });
+    const a = new Activity({ secret: this.d.secret, host: who.host, cast: this.d.cast, ipPrefix: this.d.template.decoyIpPrefix, kernel: who.kernel });
     refreshWorld(this.d.state, sid, a, this.d.cast, who, now, mails);
   }
 
@@ -201,15 +201,7 @@ export class SessionEngine {
     });
   }
 
-  private world(sid: string, who: Identity): World {
-    const st = this.d.state;
-    return {
-      who, now: this.now(),
-      read: (p) => { const f = st.get(sid, "file", p); if (!f || f.value === null) return null; const c = (f.value as { content?: unknown }).content; return typeof c === "string" ? c : ""; },
-      isDir: (p) => p === "/" || Boolean(st.get(sid, "dir", p)),
-      list: (p) => st.children(sid, p).map((f) => f.key.split("/").pop() ?? ""),
-    };
-  }
+  private world(sid: string, who: Identity): World { return worldOf(this.d.state, sid, who, this.d.secret, this.now()); }
 
   private deps(node: NodeSpec, sid: string, who: Identity, persona: Persona, extra: Partial<EmuDeps> = {}): EmuDeps {
     return {
@@ -319,7 +311,7 @@ export class SessionEngine {
     if (cd) {
       const target = !cd[1] || cd[1] === "~" ? (who.user === "root" ? "/root" : `/home/${who.user}`) : normPath(cd[1].replace(/^~(?=\/)/, who.user === "root" ? "/root" : `/home/${who.user}`), who.cwd);
       this.ev(node, ctx, "shell", "shell", { command: cmd.slice(0, 200), source: "state", exit_code: 0 });
-      if (target === "/" || this.d.state.get(sid, "dir", target)) return { stdout: "", stderr: "", exit_code: 0, cwd: target, hostname: who.host };
+      if (this.world(sid, who).isDir(target)) return { stdout: "", stderr: "", exit_code: 0, cwd: target, hostname: who.host };
       return { stdout: "", stderr: `bash: cd: ${cd[1]}: No such file or directory\n`, exit_code: 1, cwd: who.cwd, hostname: who.host };
     }
     await this.observe(node, ctx, sid, who, persona, cmd);
@@ -340,6 +332,11 @@ export class SessionEngine {
     await this.observe(node, ctx, sid, who, persona, path);
     this.ev(node, ctx, "fs", "decoy_fs", { op: "list", fs_path: path });
     const size = (f: { value: unknown }) => { const c = (f.value as { content?: unknown } | null)?.content; return typeof c === "string" ? Buffer.byteLength(c) : 4096; };
+    if (/^\/proc(\/|$)/.test(path)) {
+      const w = this.world(sid, who), at = (n: string) => `${path}/${n}`;
+      if (w.isDir(path)) return { entries: w.list(path).map((name) => ({ name, type: w.isDir(at(name)) ? "dir" as const : "file" as const, size: 0 })).sort((a, b) => a.name.localeCompare(b.name)) };
+      return w.read(path) === null ? { error: "not found" } : { entries: [{ name: path.split("/").pop() ?? path, type: "file", size: 0 }] };
+    }
     const file = this.d.state.get(sid, "file", path);
     if (file) return { entries: [{ name: path.split("/").pop() ?? path, type: "file", size: size(file) }] };
     if (path !== "/" && !this.d.state.get(sid, "dir", path)) return { error: "not found" };
@@ -354,8 +351,10 @@ export class SessionEngine {
     const path = normPath(q.path);
     await this.observe(node, ctx, sid, who, persona, path);
     this.ev(node, ctx, "fs", "decoy_fs", { op: "read", fs_path: path });
+    const live = path.startsWith("/proc/") ? this.world(sid, who).read(path) : null;
     const f = this.d.state.get(sid, "file", path);
-    this.ev(node, ctx, "fs", "system_audit", { ...auditFile(path, "read", who, Boolean(f)) });
+    this.ev(node, ctx, "fs", "system_audit", { ...auditFile(path, "read", who, Boolean(f) || live !== null) });
+    if (path.startsWith("/proc/")) return live === null ? { error: "not found" } : { content: live };
     if (!f) return { error: "not found" };
     const c = (f.value as { content?: unknown } | null)?.content;
     return { content: typeof c === "string" ? c : "\u0000(binary data)\n" };
@@ -373,7 +372,7 @@ export class SessionEngine {
     // An attacker may overwrite its own files; everything else in the world is first-write-wins.
     const mine = this.d.state.get(sid, "file", path), own = Boolean((mine?.value as { uploaded?: boolean } | null)?.uploaded);
     if (mine && own) this.d.state.restore(sid, { ...mine, value: { content, uploaded: true } });
-    const r = own ? { ok: true as const } : this.d.state.lock(sid, { kind: "file", key: path, value: { content, uploaded: true } }, "engine");
+    const r = own ? { ok: true as const } : /^\/proc(\/|$)/.test(path) ? { ok: false as const, reason: "Permission denied" } : this.d.state.lock(sid, { kind: "file", key: path, value: { content, uploaded: true } }, "engine");
     this.ev(node, ctx, "fs", "system_audit", { ...auditFile(path, "write", who, r.ok) });
     return r.ok ? { ok: true } : { ok: false, error: r.reason };
   }
@@ -422,7 +421,8 @@ export class SessionEngine {
       }
       case "INFO": {
         const rv = this.banner(node, ctx).redis_version;
-        return { type: "bulk", value: `# Server\r\nredis_version:${rv}\r\nredis_mode:standalone\r\nos:Linux ${this.d.base.kernel} x86_64\r\ntcp_port:6379\r\nuptime_in_days:41\r\n# Replication\r\nrole:master\r\nconnected_slaves:0\r\n# Keyspace\r\ndb0:keys=${live().length},expires=0,avg_ttl=0\r\n` };
+        const up = Math.max(1, Math.floor((this.now() - this.world(sid, who).machine.boot(this.now())) / 1_000) - 9); // started right after boot
+        return { type: "bulk", value: `# Server\r\nredis_version:${rv}\r\nredis_mode:standalone\r\nos:Linux ${this.d.base.kernel} x86_64\r\ntcp_port:6379\r\nuptime_in_seconds:${up}\r\nuptime_in_days:${Math.floor(up / 86_400)}\r\n# Replication\r\nrole:master\r\nconnected_slaves:0\r\n# Keyspace\r\ndb0:keys=${live().length},expires=0,avg_ttl=0\r\n` };
       }
       case "CONFIG": {
         if (a[0]?.toUpperCase() !== "GET") return { type: "status", value: "OK" };

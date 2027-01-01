@@ -3,6 +3,8 @@
 // These are what every attacker types first; "echo: command not found" ends the deception at once.
 // Nothing is executed. A command this file does not know returns null and takes the usual path (emulator.ts).
 import type { Identity } from "./latency.ts";
+import { Machine, psOutput, SHELL_PID, wOutput, type Extra, type Proc } from "./machine.ts";
+import type { StateStore } from "./state.ts";
 
 export type ShellOut = { stdout: string; stderr: string; exit_code: number };
 export type World = {
@@ -11,7 +13,30 @@ export type World = {
   read(path: string): string | null; // null: no such file
   isDir(path: string): boolean;
   list(dir: string): string[]; // names in a directory
+  machine: Machine;
+  procs(cmd: string): Proc[];
+  logins(): string; // what `who` prints
 };
+
+// One attacker's view of one host: its files and processes from the state store, its hardware from machine.ts.
+export function worldOf(st: StateStore, sid: string, who: Identity, secret: string, now: number): World {
+  const machine = new Machine(secret, who.host, who.kernel);
+  const extra = (): Extra[] => st.list(sid, "process").filter((f) => /^\d+$/.test(f.key)).map((f) => { const v = f.value as { user?: string; binary: string; args?: string }; return { pid: Number(f.key), user: v.user ?? "root", cmd: v.binary + (v.args ? " " + v.args : "") }; });
+  const procs = (cmd: string) => machine.ps(now, extra(), { user: who.user, cmd });
+  return {
+    who, now, machine, procs,
+    read: (p) => {
+      if (p.startsWith("/proc/")) return machine.proc(p, now, () => procs("cat " + p));
+      const f = st.get(sid, "file", p);
+      if (!f || f.value === null) return null;
+      const c = (f.value as { content?: unknown }).content;
+      return typeof c === "string" ? c : "";
+    },
+    isDir: (p) => p === "/" || Boolean(st.get(sid, "dir", p)) || machine.procList(p, () => procs("ls")) !== null,
+    list: (p) => machine.procList(p, () => procs("ls")) ?? st.children(sid, p).map((f) => f.key.split("/").pop() ?? ""),
+    logins: () => { const f = st.get(sid, "banner", "cmd:who"); return typeof f?.value === "string" ? f.value : ""; },
+  };
+}
 
 const MAX = 262_144;
 const ok = (stdout: string, code = 0): ShellOut => ({ stdout: stdout.slice(0, MAX), stderr: "", exit_code: code });
@@ -50,7 +75,7 @@ export function takeRedirect(cmd: string): Redirect {
 
 type Word = { text: string; glob: boolean };
 function words(line: string, w: World): Word[] | null {
-  const vars: Record<string, string> = { USER: w.who.user, LOGNAME: w.who.user, HOME: home(w.who), PWD: w.who.cwd, HOSTNAME: w.who.host, SHELL: "/bin/bash", UID: String(w.who.uid), "?": "0", $: "21407" };
+  const vars: Record<string, string> = { USER: w.who.user, LOGNAME: w.who.user, HOME: home(w.who), PWD: w.who.cwd, HOSTNAME: w.who.host, SHELL: "/bin/bash", UID: String(w.who.uid), "?": "0", $: String(SHELL_PID) };
   const out: Word[] = [];
   let cur = "", quote = "", has = false, glob = false;
   const push = () => { if (has) out.push({ text: cur, glob }); cur = ""; has = glob = false; };
@@ -144,8 +169,23 @@ export function runLocal(line: string, w: World, input?: string): ShellOut | nul
       const [wd, mo] = [date.toUTCString().slice(0, 3), date.toUTCString().slice(8, 11)], h = date.getUTCHours();
       return ok(`${wd} ${mo} ${String(date.getUTCDate()).padStart(2)} ${two(h % 12 || 12)}:${iso.slice(14, 19)} ${h < 12 ? "AM" : "PM"} UTC ${iso.slice(0, 4)}\n`);
     }
-    case "uptime": return ok(` ${date.toISOString().slice(11, 19)} up 41 days, ${3 + (date.getUTCHours() % 20)}:${date.toISOString().slice(14, 16)},  1 user,  load average: 0.08, 0.05, 0.01\n`);
-    case "nproc": return ok("4\n");
+    case "uptime":
+      if (has("s")) return ok(new Date(w.machine.boot(w.now)).toISOString().slice(0, 19).replace("T", " ") + "\n");
+      return args.length && !has("p") ? null : ok(has("p") ? w.machine.uptimePretty(w.now) : w.machine.uptime(w.now, linesOf(w.logins()).length));
+    case "w": return args.length ? null : ok(wOutput(w.machine.uptime(w.now, linesOf(w.logins()).length), w.logins()));
+    case "who": return flags.length === 1 && has("b") ? ok(`         system boot  ${new Date(w.machine.boot(w.now)).toISOString().slice(0, 16).replace("T", " ")}\n`) : null;
+    case "free": {
+      const u = flags.map((f) => ({ "-h": "h", "--human": "h", "-b": "b", "-k": "k", "-m": "m", "-g": "g" } as const)[f]);
+      return rest.length || u.length > 1 || (u.length && !u[0]) ? null : ok(w.machine.free(w.now, u[0] ?? "k"));
+    }
+    case "ps": { const s = psOutput(args, w.procs(line.trim()), w.machine.mem(w.now), w.now, w.who.user); return s === null ? null : ok(s); }
+    case "ls": {
+      const p = abs(rest[0] ?? ".", w);
+      if (!/^\/proc(\/|$)/.test(p) || flags.length || rest.length > 1) return null;
+      if (w.isDir(p)) return ok(join(w.list(p).sort()));
+      return w.read(p) === null ? { stdout: "", stderr: `ls: cannot access '${rest[0]}': No such file or directory\n`, exit_code: 2 } : ok((rest[0] ?? p) + "\n");
+    }
+    case "nproc": return ok(`${w.machine.cpus}\n`);
     case "arch": return ok("x86_64\n");
     case "groups": return ok(w.who.user + "\n");
     case "env": case "printenv": {
