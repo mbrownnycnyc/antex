@@ -110,6 +110,9 @@ cell (agents are stochastic).
 The benign false-positive rate is a ship blocker at any value above zero, for the same reason the
 STRAT made the secret scanner exact: deception served to a customer is an incident.
 
+**Keeping both sides current.** When a signed policy puts a technique to use, ARTREKHA gets it as a draft to test, and what ARTREKHA puts to use
+arrives here as a draft to look for. See `docs/INTEL-CYCLE.md`.
+
 ## 7. Risks and how the plan handles them
 
 | Risk | Handling |

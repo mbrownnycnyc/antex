@@ -48,6 +48,7 @@ edge/engine/decoys --events--> control (ingest) --sync every 2 s--> edges: signe
 | `ANTEX_LOKI_URL` | control | optional: push every event to this Loki (`/loki/api/v1/push`, ECS JSON lines, labels `service="antex"`, `engagement`, `component`, `antex_state`). Planted secrets are masked. Up to 20000 lines wait during an outage; `events.jsonl` stays the record. No authentication: use a private network |
 | `ANTEX_GTFO_URL`, `ANTEX_GTFO_TOKEN` | control | GTFO's address and its ingest token (default: ANTEX's own ingest token). Turns on containment signals, lead-up and the event record. For a self-signed GTFO certificate set `NODE_EXTRA_CA_CERTS` |
 | `ANTEX_GTFO_TELEMETRY` | control | `0` keeps the event record here and sends only signals and lead-up. Default on with `ANTEX_GTFO_URL` |
+| `ANTEX_ARTREKHA_URL`, `ANTEX_ARTREKHA_TOKEN`, `ANTEX_TRADECRAFT_TOKEN` | control | intel cycle with ARTREKHA, see `docs/INTEL-CYCLE.md`. Default off |
 | `ANTEX_BENIGN_SAMPLE` | control | `1` (with `ANTEX_GTFO_URL`): edges also sample requests of `normal` clients for GTFO's false-positive replay, which needs 100 of them before any profile can pass. Same sanitized fields as the lead-up, without the client address; one per fingerprint (header names, user agent, JA3/JA4) and hour, at most 3000 a day per edge, held 10 minutes and dropped if the client was promoted meanwhile. A patient attacker who stays `normal` can enter this set, which makes GTFO refuse a rule, never add one |
 | `ANTEX_REQUIRE_SIGNED_CONTENT` | engine | `1`: the engine serves only a template and personas with a two-person signature (Learn > Engine content) and does not start listening until the template and one persona are signed. The `signed` flag in `engine.json` then counts for nothing. Default: the console shows the status, nothing is enforced |
 | `ANTEX_BOOTSTRAP_USERS` | control | `name:role:password,...` (skips the wizard) |
@@ -89,6 +90,7 @@ Session cookie or `Bearer <session>`. Auth contract shared with ARTREKHA: `/api/
 `/api/policy/history`, `/api/policy/versions/:hash[/restore]`, `/api/policy/wizard[/preview|/submit]` (operator), `/api/mode`,
 `/api/canaries`, `/api/events`, `/api/export/ecs`, `/api/respond`, `/api/learn`,
 `/api/learn/candidates[/:id/sign]`, `/api/engine/content/propose` (operator), `/api/listeners`, `/api/narrative`, `/api/users`, `/api/users/:name/role`, `DELETE /api/users/:name` (admin; last admin protected).
+Intel cycle: `/api/tradecraft`, `/api/tradecraft/inbox` (ARTREKHA's token or operator), `/api/tradecraft/inbox/review` (approver).
 Machine token: `/api/ingest`, `/api/edge/sync`, `/api/canary/hit`.
 
 ## Protected app options (policy)
