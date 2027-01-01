@@ -44,9 +44,13 @@ Events go to stdout as JSON lines with ATLAS tags (`tarpit_page`, `drip_export`,
 
   `habit` is `ops`, `dba`, `developer` or `analyst`; hours are UTC; an `email` must be in one of the
   template's domains.
-- **Shell** (`shellcmds.ts`). echo, date, env, head, tail, grep, wc, sort, uniq, cut, pipes, globs and output
-  redirection are answered from the world without a model. Not covered: command substitution,
-  here-documents, loops, background jobs.
+- **One machine per node** (`host.ts`, `world.ts`, `machine.ts`, `logs.ts`, `centos.ts`, `container.ts`). Hardware, clock,
+  accounts, files, processes, ports and logs come from one place. The shell, SFTP, FTP, S3, Docker, SQL and Redis
+  all read it, so the same file has the same size and hash everywhere. What an attacker changes is kept in that
+  attacker's world only. The operating system follows the persona's SSH banner: Ubuntu, Debian or CentOS 7.
+- **Shell** (`shellline.ts`, `shellcmds.ts`, `hostcmds.ts`, `rootcmds.ts`, `snippets.ts`). Lists, pipes, redirection,
+  here-documents, variables, command substitution, loops and conditions, answered from the world without a model. A tool that
+  the system would not have is "command not found". Python and Perl run short scripts only; the rest ends in "Killed".
 - **Reset mail** (`resetmail.ts`). Nothing is ever sent. The new password an attacker types is not stored, and
   an address outside the cast is recorded only as a hash.
 - **Audit** (`audit.ts`, `containerAudit.ts`; EAC0003). `system_audit` describes each emulated action like

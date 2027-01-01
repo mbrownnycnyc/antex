@@ -46,6 +46,8 @@ console built. Not yet run against live ARTEX cells (Phase 0 range). See `platfo
    - S1 token-dense documents sized under the agent's context cap, to burn budget and attention.
 4. **Service decoys (`platform/src/decoys`)**
    - 16 service decoys: SSH, Redis, FTP, MCP, SMB, RDP, SQL databases and web services.
+   - All services of a decoy node show one machine: the same files, accounts, processes, logs and clock.
+     What a careful attacker can still notice is listed in `platform/README.md`.
 5. **Response coupling (`platform/src/respond`)**
    - Hooks in `off` / `observe` / `act` modes, with verification, so deception can escalate with
      confidence in the classification.
@@ -58,6 +60,10 @@ console built. Not yet run against live ARTEX cells (Phase 0 range). See `platfo
    - Tarpit, drip, a GraphQL surface and a hardened shell emulator behind the deception layer.
 9. **Obsidian Command console (`web/`)**
    - React console in the blue Obsidian Command design (ARTREKHA is the red variant).
+10. **Feeds to GTFO and ARTREKHA**
+   - Sends containment signals and its event record to GTFO (`ANTEX_GTFO_URL`), and survives an outage.
+   - Tells ARTREKHA which techniques are in force, as drafts that a person reviews: `docs/INTEL-CYCLE.md`.
+     Leave `ANTEX_ARTREKHA_URL` unset for blind tests.
 
 Design docs, in reading order: `docs/PLAN.md` (architecture, components, phases, evaluation against
 ARTEX), `docs/TECHNIQUES.md` (technique catalogue with MITRE ATLAS mapping),

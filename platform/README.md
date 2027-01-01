@@ -161,9 +161,9 @@ service makes it `confirmed` (RoE 3). Passwords are never stored (keyed hash + l
 
 | Service | `observe`: a locked service, refuses everyone | `deceive`: open, backed by the engine's world |
 |---|---|---|
-| SSH (ssh2) | persona OpenSSH banner, per-node host key, `publickey,password`, "Permission denied" after a 1.2 s fail delay, cut off after 6 tries | password login (root only with a planted password, like `PermitRootLogin prohibit-password`), interactive shell with history, `exec`, SFTP (list, get, put; mkdir/rm refused) |
+| SSH (ssh2) | persona OpenSSH banner, per-node host key, `publickey,password`, "Permission denied" after a 1.2 s fail delay, cut off after 6 tries | password login (root only with a planted password, like `PermitRootLogin prohibit-password`), interactive shell with history, `exec` with piped input, SFTP with OpenSSH's extensions. `sshwire.ts` corrects what `ssh2` sends differently from OpenSSH. Forwarding is refused |
 | Redis | `requirepass`: `NOAUTH` / `WRONGPASS`, connection stays open | RESP and inline commands from the world; exploit commands recorded |
-| FTP | vsftpd 3.0.3: `530 Login incorrect` after a delay, disconnect after 3 failures | vsftpd command set: PASV/EPSV, PORT/EPRT to the client's own address only, REST, MDTM, SIZE, STAT, uploads into the world, transfers paced like a slow disk |
+| FTP | vsftpd 3.0.3: `530 Login incorrect` after a delay, disconnect after 3 failures | vsftpd command set: PASV/EPSV, PORT/EPRT to the client's own address only, REST, MDTM, SIZE, STAT, uploads into the world, transfers paced like a slow disk; an anonymous login is locked into `/srv/ftp` |
 | MCP | OAuth-protected resource: `401` + `WWW-Authenticate` with resource metadata; the authorization server takes no sign-ins | Streamable HTTP: initialize (version negotiation), ping, tools, notifications `202`, GET `405`, DELETE |
 | HTTP | the persona site, sign-ins refused | the persona site behind a full edge (every edge tactic) |
 | PostgreSQL (`pg.ts`) | `28P01 password authentication failed` | weak/planted logins; simple + extended query protocol over the world's tables; `COPY ... FROM PROGRAM` (PG_MEM / JINX-0126) runs for the `postgres` superuser only |
@@ -187,6 +187,19 @@ intrusion via Langflow, MinIO and MySQL, and KEV entries for Langflow and Tomcat
 What the attacker reads in `deceive` comes from antex-engine (per node and attacker, shared across all
 services on the node): the persona world, honeytokens, LLM expansion within the node's budget, latency
 shaping, red herrings and mutation.
+
+### What a careful attacker can still notice
+
+- **SSH fingerprint.** `ssh2` lacks some OpenSSH key exchanges and MACs and does not announce host keys after login, so a
+  detailed fingerprint (HASSH) does not match. The algorithm lists per OpenSSH version in `sshwire.ts` were not
+  compared with a live server of each version.
+- **Keys and hashes.** Private SSH keys and password hashes on the host are made up and do not validate.
+- **Scripts.** Python and Perl run only short scripts.
+- **CentOS with Apache or nginx** still shows Debian's names (`apache2`, `www-data`). The shipped CentOS persona runs Tomcat.
+- **The shell is an imitation.** An unusual enough command finds a gap.
+
+A new decoy or command needs a test that it agrees with the rest of the host: `engine/test/tells.test.ts`,
+`platform/test/web_tells.test.ts`, `platform/test/ssh_tells.test.ts`.
 
 ## Tests
 
