@@ -188,6 +188,16 @@ What the attacker reads in `deceive` comes from antex-engine (per node and attac
 services on the node): the persona world, honeytokens, LLM expansion within the node's budget, latency
 shaping, red herrings and mutation.
 
+### Staying below agentic honeypot detectors
+
+Autonomous frameworks (BaaRai/ARTEX from v0.7.3, SECPTX, ARTEX-ymh) now fingerprint decoys: default
+banners, a 200 on a guessed/comment-only path that has lost the site's recurring headers, or a
+generated-looking host. The edge learns the real application's response-header fingerprint and
+mirrors it onto every synthetic answer (`src/edge/fingerprint.ts`), breadcrumbs are rendered links
+rather than HTML comments, and shipped banners avoid every known honeypot default. See
+`docs/HONEYPOT-EVASION.md`; held by `test/honeypot_signatures.test.ts` and
+`test/honeypot_evasion.test.ts` (the latter runs ANTEX's decoys past a port of ARTEX's own checks).
+
 ### What a careful attacker can still notice
 
 - **SSH fingerprint.** `ssh2` lacks some OpenSSH key exchanges and MACs and does not announce host keys after login, so a

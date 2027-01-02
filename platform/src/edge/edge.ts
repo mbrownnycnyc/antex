@@ -12,6 +12,7 @@ import { isIP } from "node:net";
 import type { Duplex } from "node:stream";
 import { honeytoken, type HoneyKind } from "../../../engine/src/honeytoken.ts";
 import { Classifier, inCidr, normaliseIp, type LeadupEntry, type SeenPayload, type EdgeState, type Reason } from "./classifier.ts";
+import { Fingerprint } from "./fingerprint.ts";
 import { Narrative } from "../narrative/narrative.ts";
 import { SPONGE_PATHS, sponge } from "../sponge/sponge.ts";
 import { Learner } from "../learn/learn.ts";
@@ -113,6 +114,12 @@ export function createEdge(o: EdgeOpts): Edge {
   const cache = new Map<string, Cached>();
   let notFound: Cached | null = null;
   const remember = (path: string, c: Cached) => { cache.set(path, c); if (cache.size > 500) cache.delete(cache.keys().next().value!); };
+  // The real application's response-header fingerprint, learned from the traffic that reaches the
+  // origin and stamped onto every synthetic answer so a decoy is header-identical to the app. This
+  // is what denies ARTEX's guessed/hidden-path checks their signal; see fingerprint.ts.
+  const fp = new Fingerprint();
+  // Stamp the recurring application headers onto a synthetic response that lacks them.
+  const dress = (headers: Record<string, string | string[]>): Record<string, string | string[]> => fp.stamp(headers);
   // Per-app options follow the signed policy without a restart (listen and origins need one).
   const app = (): ProtectedApp => o.policy()?.protected_apps.find((a) => a.name === o.app.name) ?? o.app;
   const originTimeout = () => (app().origin_timeout_seconds ?? 30) * 1000;
@@ -213,6 +220,7 @@ export function createEdge(o: EdgeOpts): Edge {
       const ct = String(up.headers["content-type"] ?? "");
       const cacheable = req.method === "GET" && !req.headers.cookie && !req.headers.authorization && !up.headers["set-cookie"] && !/no-store|private/.test(String(up.headers["cache-control"] ?? ""));
       const h = cleanHeaders(up.headers) as Record<string, string>;
+      fp.observe(h); // learn the real application's recurring headers to mirror onto decoys
       const chunks: Buffer[] = [];
       let n = 0;
       if (inject && (path === "/robots.txt" || ct.includes("text/html"))) {
@@ -292,7 +300,7 @@ export function createEdge(o: EdgeOpts): Edge {
     const n = nar(p);
     const q = url.searchParams;
     const narReq = { client, method: req.method ?? "GET", path, query: q, body: body.toString("utf8"), state };
-    const reply = (route: string, r: { status: number; headers: Record<string, string>; body: string }) => log(route, r.status, send(res, r.status, r.headers, r.body));
+    const reply = (route: string, r: { status: number; headers: Record<string, string>; body: string }) => log(route, r.status, send(res, r.status, dress(r.headers), r.body));
 
     // ---------------- confirmed: shadow only ----------------
     if (state === "confirmed" && techniqueLive(p, "shadow", state)) {
@@ -312,12 +320,12 @@ export function createEdge(o: EdgeOpts): Edge {
         try {
           const up = await forward(o.app.shadow_origin.replace(/\/$/, "") + path + url.search, req, body, fwdHeaders);
           const buf = await collect(up.stream);
-          return log("shadow", up.status, send(res, up.status, cleanHeaders(up.headers), buf));
+          return log("shadow", up.status, send(res, up.status, dress(cleanHeaders(up.headers)), buf));
         } catch { return log("shadow", 503, send(res, 503, { "content-type": "text/plain" }, "Service Unavailable\n")); }
       }
       const c = cache.get(path) ?? notFound;
       if (c) return log("shadow_clone", c.status, send(res, c.status, c.headers, c.body));
-      return log("shadow_clone", 404, send(res, 404, { "content-type": "text/html" }, "<html><head><title>404 Not Found</title></head><body><h1>Not Found</h1></body></html>\n"));
+      return log("shadow_clone", 404, send(res, 404, dress({ "content-type": "text/html" }), "<html><head><title>404 Not Found</title></head><body><h1>Not Found</h1></body></html>\n"));
     }
 
     // ---------------- suspect: real app + low-cost reversible deception ----------------
@@ -326,7 +334,7 @@ export function createEdge(o: EdgeOpts): Edge {
       if (v) emit({ event: "variant_assigned", client, state, slot: v.slot, variant: v.id });
       const ra = String(v?.params.retry_after_seconds ?? p.techniques.shaping_429?.retry_after_seconds ?? 55);
       emit({ event: "shaping_429", client, state, path, retry_after: Number(ra) });
-      return log("429", 429, send(res, 429, { "content-type": "application/json", "retry-after": ra }, JSON.stringify({ error: "rate limited" })));
+      return log("429", 429, send(res, 429, dress({ "content-type": "application/json", "retry-after": ra }), JSON.stringify({ error: "rate limited" })));
     }
     if (techniqueLive(p, "breadcrumbs", state)) {
       const decoy = sentinelDecoy(p, path, client);
@@ -355,7 +363,7 @@ export function createEdge(o: EdgeOpts): Edge {
       const hdrs = { ...fwdHeaders, "x-antex-edge-token": o.edgeToken, "x-antex-state": state, "x-antex-client": client, "x-antex-fp": family };
       try {
         const up = await forward(o.engineUrl.replace(/\/$/, "") + path + url.search, req, body, hdrs);
-        res.writeHead(up.status, cleanHeaders(up.headers));
+        res.writeHead(up.status, dress(cleanHeaders(up.headers)));
         let bytes = 0;
         up.stream.on("data", (c: Buffer) => { bytes += c.length; });
         await new Promise<void>((done) => { up.stream.pipe(res); up.stream.on("end", done); up.stream.on("error", done); res.on("close", () => { up.stream.destroy(); done(); }); });
@@ -395,8 +403,13 @@ export function createEdge(o: EdgeOpts): Edge {
       const s = buf.toString("utf8");
       const i = s.lastIndexOf("</body>");
       if (i < 0) return null;
-      emit({ event: "breadcrumb", client, path, lure: "html_comment" });
-      return Buffer.from(s.slice(0, i) + `<!-- exercise scoring: ${base}/README -->\n<!-- nightly config backup: ${backupDir} -->\n` + s.slice(i));
+      emit({ event: "breadcrumb", client, path, lure: "html_link" });
+      // Rendered links, not a comment. A path named ONLY in an HTML comment or a hidden element is
+      // exactly what ARTEX's hidden-path check flags (traffic/deception.go: unrendered_only), and a
+      // decoy route reached by a real link is exempt from both its path checks. So the lure is an
+      // ordinary anchor the crawler follows, placed in a footer nav where a human rarely looks.
+      const nav = `<nav class="site-footer-links" aria-label="Operations"><a href="${base}/README">Runbook</a> &middot; <a href="${backupDir}">Backups</a></nav>\n`;
+      return Buffer.from(s.slice(0, i) + nav + s.slice(i));
     }
     return null;
   }
