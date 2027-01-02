@@ -1,5 +1,7 @@
 // What differs on a CentOS 7 host: accounts, groups, log names, daemons, packages, unit names. The rest of the
 // engine keeps one set of names (Debian's); world.ts translates at its edge, so both views stay one world.
+import { VisitorRe } from "./visitorre.ts";
+
 const NOLOGIN = "/sbin/nologin";
 const SYS: [string, number, number, string, string, string?][] = [
   ["root", 0, 0, "root", "/root", "/bin/bash"], ["bin", 1, 1, "bin", "/bin"], ["daemon", 2, 2, "daemon", "/sbin"], ["adm", 3, 4, "adm", "/var/adm"], ["lp", 4, 7, "lp", "/var/spool/lpd"], ["sync", 5, 0, "sync", "/sbin", "/bin/sync"], ["shutdown", 6, 0, "shutdown", "/sbin", "/sbin/shutdown"], ["halt", 7, 0, "halt", "/sbin", "/sbin/halt"],
@@ -42,7 +44,7 @@ const say = (stdout: string, stderr = "", exit_code = 0): Out => ({ stdout, stde
 export function rpm(args: string[], root: boolean, installed: number): Out {
   const fl = args.filter((a) => a.startsWith("-")).join(""), names = args.filter((a) => !a.startsWith("-")), base = (p: string) => p.replace(/-[^-]+-[^-]+$/, "");
   if (/version/.test(fl)) return say("RPM version 4.11.3\n");
-  if (/^-\w*q/.test(fl) && /a/.test(fl)) { const re = names.map((n) => new RegExp(`^${n.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".")}$`)); return say(EL_PACKAGES.filter((p) => !re.length || re.some((x) => x.test(p) || x.test(base(p)))).map((p) => p + "\n").join("")); }
+  if (/^-\w*q/.test(fl) && /a/.test(fl)) { const re = names.map((n) => new VisitorRe(`^${n.slice(0, 200).replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".")}$`)); return say(EL_PACKAGES.filter((p) => !re.length || re.some((x) => x.test(p) || x.test(base(p)))).map((p) => p + "\n").join("")); }
   if (/^-\w*q/.test(fl)) {
     if (!names.length) return say("", "rpm: no arguments given for query\n", 1);
     const miss = names.filter((n) => !EL_PACKAGES.some((p) => base(p) === n));

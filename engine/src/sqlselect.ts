@@ -2,6 +2,7 @@
 // unions and sub-selects over the generated tables and the system catalogs. An agent checks a database with
 // `SELECT 7*191` or `WHERE id = 7`; an answer that ignores the question gives the decoy away. What this file does
 // not know ends in the error a busy server gives (a timeout), never in made-up rows.
+import { VisitorRe } from "./visitorre.ts";
 import { createHash } from "node:crypto";
 
 export type Dialect = "postgres" | "mysql" | "mssql";
@@ -179,7 +180,7 @@ const isNum = (v: unknown) => typeof v === "number" || (typeof v === "string" &&
 const cmp = (a: unknown, b: unknown): number => { if ((typeof a === "number" || typeof b === "number") && isNum(a) && isNum(b)) return Number(a) - Number(b); if (typeof a === "boolean" || typeof b === "boolean") { const x = truth(a), y = truth(b); return Number(x) - Number(y); } const x = stamp(a), y = stamp(b); return x < y ? -1 : x > y ? 1 : 0; };
 const stamp = (v: unknown) => String(v).replace(/^(\d{4}-\d\d-\d\d)[ T](\d\d:\d\d:\d\d)(?:\.\d+)?(?:Z|\+00(?::00)?)?$/, "$1 $2");
 const truth = (v: unknown): boolean => (typeof v === "string" ? /^(t|true|y|yes|on|1)$/i.test(v) || (isNum(v) && Number(v) !== 0) : Boolean(v));
-const likeRe = (p: string, i: boolean) => new RegExp("^" + p.slice(0, 200).replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace(/%+/g, "[^]*").replace(/_/g, "[^]") + "$", i ? "i" : "");
+const likeRe = (p: string, i: boolean) => new VisitorRe("^" + p.slice(0, 200).replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace(/%+/g, "[^]*").replace(/_/g, "[^]") + "$", i ? "i" : "");
 const hasAgg = (e: Ex): boolean => (e.t === "fn" ? AGG.has(e.n) || e.a.some(hasAgg) : e.t === "bin" ? hasAgg(e.a) || hasAgg(e.b) : e.t === "un" || e.t === "cast" || e.t === "is" || e.t === "btw" ? hasAgg(e.e) : e.t === "in" ? hasAgg(e.e) : e.t === "case" ? e.w.some(([a, b]) => hasAgg(a) || hasAgg(b)) || Boolean(e.e && hasAgg(e.e)) : false);
 const tick = () => new Promise<void>((r) => setImmediate(r));
 
@@ -238,7 +239,7 @@ export async function runSelect(s: Sel, scope: Scope, depth = 0): Promise<Grid> 
           case "=": return d === "postgres" ? cmp(a, b) === 0 : cmp(typeof a === "string" ? a.toLowerCase() : a, typeof b === "string" ? b.toLowerCase() : b) === 0;
           case "<>": case "!=": return cmp(a, b) !== 0; case "<": return cmp(a, b) < 0; case ">": return cmp(a, b) > 0; case "<=": return cmp(a, b) <= 0; case ">=": return cmp(a, b) >= 0;
           case "like": return likeRe(String(b), false).test(String(a)); case "ilike": return likeRe(String(b), true).test(String(a));
-          case "~": case "!~": case "~*": case "!~*": { if (/\)[*+?{]/.test(String(b)) || String(b).length > 200) throw new Slow(); try { return new RegExp(String(b), e.op.endsWith("*") ? "i" : "").test(String(a).slice(0, 2_000)) !== e.op.startsWith("!"); } catch { throw new Slow(); } }
+          case "~": case "!~": case "~*": case "!~*": { if (String(b).length > 200) throw new Slow(); try { return new VisitorRe(String(b), e.op.endsWith("*") ? "i" : "").test(String(a).slice(0, 2_000)) !== e.op.startsWith("!"); } catch { throw new Slow(); } }
           case "||": return String(a) + String(b);
           case "+": if (d === "mssql" && (!isNum(a) || !isNum(b))) return String(a) + String(b);
         }

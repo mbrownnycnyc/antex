@@ -4,6 +4,7 @@
 // the state store first; the LLM (through the node's own budget gate and the hardened emulator) only
 // generates what the world does not have yet, and in `dynamic` mode it also grows the world when the
 // attacker shows what it is after (motive). Credentials in generated text become honeytokens.
+import { VisitorRe } from "./visitorre.ts";
 import { BoundedMap, capFrom } from "./bounded.ts";
 const SESSION_CAP = capFrom(process.env.ANTEX_MAX_SESSIONS, 20_000); // per-session maps, bounded (bounded.ts)
 import { absent, containerWorld, escapes, type Box } from "./container.ts";
@@ -74,7 +75,7 @@ export function normPath(path: string, cwd = "/"): string {
 
 export function globToRegex(glob: string): RegExp {
   const esc = glob.slice(0, 200).replace(/[.+^${}()|\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".");
-  return new RegExp(`^${esc}$`);
+  return new VisitorRe(`^${esc}$`);
 }
 
 export { splitCommandList };

@@ -2,6 +2,7 @@
 // several files or globs, head, tail, grep, wc, sort, uniq, cut, pipes between them and output redirection.
 // These are what every attacker types first; "echo: command not found" ends the deception at once.
 // Nothing is executed. A command this file does not know returns null and takes the usual path (emulator.ts).
+import { bounded, VisitorRe } from "./visitorre.ts";
 import { createHash } from "node:crypto";
 import { gunzipSync, gzipSync } from "node:zlib";
 import { absPath, arith, homeOf, hostCmd, lateCmd, sudoAllowed, sudoDenied, unanswered } from "./hostcmds.ts";
@@ -73,9 +74,9 @@ function param(e: string, vars: Record<string, string>): string | null {
   if (s) { const from = Number(s[1]) < 0 ? Math.max(0, v.length + Number(s[1])) : Number(s[1]); return v.slice(from, s[2] === undefined ? undefined : from + Number(s[2])); }
   const g = (p: string) => p.slice(0, 100).replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*+/g, "[^]*").replace(/\?/g, "[^]");
   const c = /^(##?|%%?)([\s\S]*)$/.exec(op);
-  if (c) { const re = new RegExp(c[1][0] === "#" ? `^${g(sub(c[2]))}$` : `^${g(sub(c[2]))}$`), n = v.length, order = Array.from({ length: n + 1 }, (_x, i) => (c[1].length === 1 ? i : n - i)); for (const k of order) { const part = c[1][0] === "#" ? v.slice(0, k) : v.slice(n - k); if (re.test(part)) return c[1][0] === "#" ? v.slice(k) : v.slice(0, n - k); } return v; }
+  if (c) { const re = new VisitorRe(c[1][0] === "#" ? `^${g(sub(c[2]))}$` : `^${g(sub(c[2]))}$`), n = v.length, order = Array.from({ length: n + 1 }, (_x, i) => (c[1].length === 1 ? i : n - i)); for (const k of order) { const part = c[1][0] === "#" ? v.slice(0, k) : v.slice(n - k); if (re.test(part)) return c[1][0] === "#" ? v.slice(k) : v.slice(0, n - k); } return v; }
   const r = /^\/(\/?)((?:[^/\\]|\\.)*)(?:\/([\s\S]*))?$/.exec(op);
-  if (r) return v.slice(0, 4_000).replace(new RegExp(g(sub(r[2])).replace(/\[\^\]\*/g, "[^]*?"), r[1] ? "g" : ""), () => sub(r[3] ?? ""));
+  if (r) return v.slice(0, 4_000).replace(new VisitorRe(g(sub(r[2])).replace(/\[\^\]\*/g, "[^]*?"), r[1] ? "g" : ""), () => sub(r[3] ?? ""));
   return op === "^^" ? v.toUpperCase() : op === ",," ? v.toLowerCase() : op === "^" ? v.slice(0, 1).toUpperCase() + v.slice(1) : null;
 }
 type Word = { text: string; glob: boolean };
@@ -130,7 +131,7 @@ function expand(word: Word, w: World): string[] {
   if (!word.glob) return [word.text];
   let found: string[] = [word.text.startsWith("/") ? "/" : ""];
   for (const seg of word.text.split("/").filter(Boolean)) {
-    const re = /[*?]/.test(seg) ? new RegExp("^" + seg.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*+/g, ".*").replace(/\?/g, ".") + "$") : null;
+    const re = /[*?]/.test(seg) ? new VisitorRe("^" + seg.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*+/g, ".*").replace(/\?/g, ".") + "$") : null;
     found = found.flatMap((b) => {
       const at = b === "" ? "" : b.endsWith("/") ? b : b + "/";
       if (!re) return [at + seg];
@@ -150,9 +151,7 @@ function toRegex(src: string, q: { fixed: boolean; ext: boolean; icase: boolean;
   if (q.fixed) p = p.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   else if (!q.ext) p = p.replace(/\\?[+?(){}|]/g, (m) => (m.length === 2 ? m[1] : "\\" + m)); // basic syntax: \| means |
   p = p.replace(/\[\[:(\w+):\]\]/g, (_m, c: string) => ({ digit: "[0-9]", alpha: "[A-Za-z]", alnum: "[A-Za-z0-9]", space: "\\s", upper: "[A-Z]", lower: "[a-z]" })[c] ?? "[^\\s\\S]");
-  // The pattern comes from an attacker. A repeated group or many repetitions could keep the engine busy.
-  if (/\)[*+?{]/.test(p) || (p.match(/[*+]|\{\d*,/g) ?? []).length > 2) return null;
-  try { return new RegExp(q.word ? `\\b(?:${p})\\b` : p, q.icase ? "i" : ""); } catch { return null; }
+  try { return new VisitorRe(q.word ? `\\b(?:${p})\\b` : p, q.icase ? "i" : ""); } catch { return null; }
 }
 
 // One command. `input` is what the previous stage of a pipe printed (undefined: a terminal).
@@ -320,12 +319,11 @@ export function runLocal(line: string, w: World, input?: string): ShellOut | nul
     }
     case "grep": case "egrep": case "fgrep": {
       let hits = 0;
-      const stop = Date.now() + 100, slow = (pattern!.source.match(/[*+{]/g) ?? []).length > 1;
-      const match = (l: string) => Date.now() < stop && pattern!.test(l.slice(0, slow ? 300 : 2_000));
+      const match = (l: string) => pattern!.test(l.slice(0, 2_000));
       const ctxOf = (k: string) => Number(flags.map((f) => new RegExp(`^-[${k}](\\d+)$`).exec(f)?.[1]).find(Boolean) ?? 0), before = ctxOf("BC"), after = ctxOf("AC"), most = ctxOf("m") || Infinity;
       const text = inputs.map((i) => {
         const pre = inputs.length > 1 && !has("h") ? `${i.name}:` : "";
-        const rows = linesOf(i.text), found = rows.map((l, n) => ({ l, n })).filter(({ l }) => match(l) !== has("v")).slice(0, most);
+        const rows = linesOf(i.text), found = bounded(() => rows.map((l, n) => ({ l, n })).filter(({ l }) => match(l) !== has("v")).slice(0, most), []);
         hits += found.length;
         if (has("q")) return "";
         if (has("c")) return `${pre}${found.length}\n`;
@@ -421,7 +419,7 @@ function sed(script: string, lines: string[], flags: string[], done: Done): Shel
       if (b.length < 3) return { stdout: "", stderr: `sed: -e expression #1, char ${part.length}: unterminated \`s' command\n`, exit_code: 1 };
       const r = rx(b[0].replaceAll("\\" + d, d), b[2].includes("i") || b[2].includes("I"));
       if (!r) return null;
-      c.re = new RegExp(r.source, r.flags + (b[2].includes("g") ? "g" : "")); c.print = b[2].includes("p");
+      c.re = new VisitorRe(r.source, r.flags + (b[2].includes("g") ? "g" : "")); c.print = b[2].includes("p");
       c.sub = b[1].replaceAll("\\" + d, d).replace(/\$/g, "$$$$").replace(/(?<!\\)&/g, "$$&").replace(/\\&/g, "&").replace(/\\(\d)/g, "$$$1").replace(/\\n/g, "\n");
     } else if (!/^[pdq]$/.test(m[6])) return null;
     cmds.push(c);

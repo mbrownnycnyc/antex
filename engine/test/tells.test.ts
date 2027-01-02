@@ -163,3 +163,15 @@ test("a login without a terminal, and without root, looks like one", async () =>
   for (const l of (await me("lastlog")).split("\n").filter((x) => /\+0000/.test(x))) assert.ok(Date.parse(l.slice(-30).replace(/^\D*?(\w{3} +\d+ [\d:]+) \+0000 (\d+)$/, "$1 $2 UTC")) <= Date.now() || Number.isNaN(Date.parse(l)), l);
   assert.equal((await me("grep -rl DATABASE_URL / --include=*.sh 2>/dev/null")).trim(), "/usr/local/bin/db-backup.sh");
 });
+
+test("a pattern that backtracks without end cannot stop the process, and ordinary ones still match", async () => {
+  const a = "a".repeat(60), alt = "(a|a)".repeat(24) + "c", opt = "a?".repeat(28) + "a".repeat(28) + "c", star = "*a".repeat(12) + "*c", t = Date.now();
+  for (const c of [`echo ${a} | grep -E '${alt}'`, `echo ${a}b | grep -E '(a+)+$'`, `echo ${a} > /tmp/x; grep -rE '${opt}' /tmp/x`, `[[ ${a} =~ ${opt} ]]`, `[[ ${a + a} == ${star} ]]`,
+    `case ${a + a} in ${star}) echo y;; esac`, `find /tmp -name '${star}'`, `echo ${a} | sed -E 's/${alt}/x/'`, `echo ${a} | awk '/${alt}/{print}'`, `v=${a + a}; echo \${v##${star}}`]) await out(c);
+  await sql(`select '${a}' ~ '${alt}', '${a + a}' like '${"%a".repeat(12)}%c'`);
+  await kv("SET", a + a, "1"); await kv("KEYS", star);
+  assert.ok(Date.now() - t < 15_000, `${Date.now() - t} ms`);
+  assert.equal(await out("printf 'abab\\nac\\nxx\\n' | grep -nE '^(ab)+$|c$'"), "1:abab\n2:ac\n");
+  assert.equal(await out("echo 'key = (abc)' | sed -E 's/([a-z]+) = \\((a|b|c)+\\)/\\1:\\2/'"), "key:c\n");
+  assert.match(await out("grep -rE '^(root|daemon):[^:]*:[0-9]+:' /etc/passwd"), /root:x:0:0/);
+});

@@ -2,6 +2,7 @@
 // loops, conditions and functions of one-liners. Each simple command goes back to the caller (session.ts,
 // server.ts), which answers it from the world or the model. Everything is bounded: nesting, rounds, commands
 // and output. Nothing is executed on the host.
+import { VisitorRe } from "./visitorre.ts";
 import { absPath, homeOf, sudoAllowed } from "./hostcmds.ts";
 import { isFilter, runLocal, takeRedirect, wordsOf, type ShellOut } from "./shellcmds.ts";
 import { change, CHANGES } from "./rootcmds.ts";
@@ -168,7 +169,7 @@ async function compound(src: string, env: Env, cwd: string, tty: boolean, depth:
   }
   if (kind === "case") {
     const m = /^case\s+(\S+)\s+in\s*([\s\S]*?)\s*esac$/.exec(src), w = env.world(cwd, false, env.vars), v = m ? wordsOf(await substitute(m[1], go), w)?.[0] ?? "" : "";
-    for (const arm of (m?.[2] ?? "").split(";;")) { const a = /^\(?([^)]*)\)([\s\S]*)$/.exec(arm.trimStart()); if (a && a[1].split("|").some((p) => new RegExp("^" + p.trim().slice(0, 100).replace(/^["']|["']$/g, "").replace(/[.+^${}()\\]/g, "\\$&").replace(/\*+/g, ".*").replace(/\?/g, ".") + "$").test(v))) return go(a[2]); }
+    for (const arm of (m?.[2] ?? "").split(";;")) { const a = /^\(?([^)]*)\)([\s\S]*)$/.exec(arm.trimStart()); if (a && a[1].split("|").some((p) => new VisitorRe("^" + p.trim().slice(0, 100).replace(/^["']|["']$/g, "").replace(/[.+^${}()\\]/g, "\\$&").replace(/\*+/g, ".*").replace(/\?/g, ".") + "$").test(v))) return go(a[2]); }
     return acc;
   }
   const d = at("do");
