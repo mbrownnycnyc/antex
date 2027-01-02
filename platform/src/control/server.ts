@@ -11,6 +11,7 @@ import { dirname, extname, join, normalize } from "node:path";
 import { Hub, HubError, mask } from "./hub.ts";
 import { BoundedMap } from "../../../engine/src/bounded.ts";
 import { mkEvent, type AntexEvent } from "../shared/events.ts";
+import type { Tradecraft } from "./tradecraft.ts";
 import { ROE_RULES, WIZARD_PORTS, buildEngineConfig, buildPolicyYaml, parseSetup, writeAtomic } from "./setup.ts";
 import { DECOY_SERVICE_KINDS, canonicalYaml, parsePolicy, policyHash, validate } from "../shared/policy.ts";
 import { answersFrom, applyAnswers, parseAnswers, parseText, templateText } from "./policyWizard.ts";
@@ -23,6 +24,8 @@ const tokenHash = (tok: string) => createHash("sha256").update(tok).digest("hex"
 const RANK: Record<Role, number> = { viewer: 0, operator: 1, approver: 2, admin: 3 };
 
 export type ControlOpts = {
+  /** Intel cycle with ARTREKHA. Its token opens only the inbox. */
+  tradecraft?: Tradecraft; tradecraftToken?: string;
   dataDir: string; ingestToken: string; webDir?: string; now?: () => number; features?: string[]; log?: (s: string) => void; tls?: { cert: Buffer | string; key: Buffer | string } | null;
   // Called after a "delete all data" / restore request is stored; main.ts exits so the container restarts
   // and applies it at start. Without it (tests, embedding) the request waits for the next start.
@@ -226,6 +229,7 @@ export function createControl(hub: Hub, o: ControlOpts): { server: Server; accou
   };
   const wizardNote = (b: { id: string | null; kind: string }) =>
     `Written with the ANTEX policy wizard (System > Policy > New policy).\nBase: ${b.kind === "template" ? "fresh template" : `${b.kind} policy ${b.id!.slice(0, 12)}`}. Drafted by an operator, signed by a different approver.`;
+  const tradecraft = () => { if (!o.tradecraft) throw new HubError(501, "the intel cycle is not configured"); return o.tradecraft; };
   const machine = (req: IncomingMessage) => {
     const a = String(req.headers.authorization ?? "");
     if (!a.toLowerCase().startsWith("bearer ") || !eq(a.slice(7).trim(), o.ingestToken)) throw new HubError(401, "machine token required");
@@ -328,9 +332,17 @@ export function createControl(hub: Hub, o: ControlOpts): { server: Server; accou
       send(res, 200, { active: hub.active, approval: hub.activeApproval(), verified: hub.verifyActive(), drafts: hub.drafts.map((d) => ({ ...d, canonical: canonicalYaml(d.text), awaiting: hub.awaiting(d), approvals: hub.approvals.filter((a) => a.hash === d.hash) })), public_key: hub.signer.publicKeyPem, key_fingerprint: hub.signer.fingerprint, mode_override: hub.modeOverride, effective_mode: hub.effectiveMode() });
     }],
     ["POST", /^\/api\/policy\/drafts$/, async (req, res) => { const s = need(req, "operator"); const b = await body(req); send(res, 201, hub.draft(String(b.text ?? ""), s.username)); }],
-    ["POST", /^\/api\/policy\/drafts\/([0-9a-f]{64})\/sign$/, (req, res, m) => { const s = need(req, "approver"); send(res, 200, hub.sign(m[1], s.username)); }],
+    ["POST", /^\/api\/policy\/drafts\/([0-9a-f]{64})\/sign$/, (req, res, m) => { const s = need(req, "approver"); send(res, 200, hub.sign(m[1], s.username)); void o.tradecraft?.sync(); }],
     ["POST", /^\/api\/policy\/drafts\/([0-9a-f]{64})\/withdraw$/, (req, res, m) => { const s = need(req, "operator"); hub.discard(m[1], s.username); send(res, 200, { ok: true }); }],
     // Policy history: every signed activation, the stored text of any version, two-person restore.
+    // Intel cycle (docs/INTEL-CYCLE.md): drafts only. Accepting one changes nothing here; a signed policy does.
+    ["GET", /^\/api\/tradecraft$/, (req, res) => { need(req, "viewer"); send(res, 200, tradecraft().view()); }],
+    ["POST", /^\/api\/tradecraft\/inbox$/, async (req, res) => {
+      const t = o.tradecraftToken, a = String(req.headers.authorization ?? "");
+      if (!(t && a.toLowerCase().startsWith("bearer ") && eq(a.slice(7).trim(), t))) need(req, "operator");
+      send(res, 200, tradecraft().receive(await body(req, 65_536)));
+    }],
+    ["POST", /^\/api\/tradecraft\/inbox\/review$/, async (req, res) => { const s = need(req, "approver"); const b = await body(req); send(res, 200, tradecraft().review(b.id, b.decision, b.note, s.username)); }],
     ["GET", /^\/api\/policy\/history$/, (req, res) => { need(req, "viewer"); send(res, 200, { history: hub.history(), active: hub.active }); }],
     ["GET", /^\/api\/policy\/versions\/([0-9a-f]{64})$/, (req, res, m) => {
       need(req, "viewer");

@@ -30,7 +30,7 @@ services:
     <<: *common
     command: ["control"]
     # ANTEX_TLS_SAN adds the compose service name to the auto-generated cert so the other roles can verify it.
-    environment: { <<: *commonenv, ANTEX_CONTROL_LISTEN: "0.0.0.0:8950", ANTEX_TLS_SAN: "DNS:control" }
+    environment: { <<: *commonenv, ANTEX_CONTROL_LISTEN: "0.0.0.0:8950", ANTEX_TLS_SAN: "DNS:control", ANTEX_GTFO_URL: "${ANTEX_GTFO_URL:-}", ANTEX_GTFO_TOKEN: "${ANTEX_GTFO_TOKEN:-}", ANTEX_ARTREKHA_URL: "${ANTEX_ARTREKHA_URL:-}", ANTEX_ARTREKHA_TOKEN: "${ANTEX_ARTREKHA_TOKEN:-}", ANTEX_TRADECRAFT_TOKEN: "${ANTEX_TRADECRAFT_TOKEN:-}", NODE_EXTRA_CA_CERTS: "${ANTEX_GTFO_CA:-}" }
     volumes: ["antex-data:/data"]
     ports: ["127.0.0.1:8950:8950"]          # console: keep it on the management network
     healthcheck: { test: ["CMD", "node", "platform/src/healthcheck.ts", "http://127.0.0.1:8950/api/health"], interval: 30s, timeout: 6s, retries: 3, start_period: 40s }

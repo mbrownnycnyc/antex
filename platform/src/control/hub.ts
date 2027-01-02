@@ -2,7 +2,7 @@
 // promotions for the edges, two-person policy signing, kill switch, learning and response.
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { canonical, effectiveDecoyNodes, parsePolicy, policyHash, validate, type DecoyNetwork, type DecoyNode, type ModuleMode, type Policy, type Variant } from "../shared/policy.ts";
 import { parseYaml } from "../shared/yaml.ts";
 import { reachFor, type Endpoint, type RoleInfo } from "../shared/netinfo.ts";
@@ -15,6 +15,7 @@ import { honeyTtlMs } from "../edge/classifier.ts";
 import { matchToolSignature, allSignatures, allCountermeasurePacks, serializeSignature, SLIVER_JARM_PREFIXES, SLIVER_JARM_SUFFIXES, type NetworkSignalFeed } from "../edge/toolSignatures.ts";
 import { candidateHash, contentHash, contentParams, type ContentItem } from "../shared/content.ts";
 import { errorText } from "../shared/link.ts";
+import { tailNote } from "./gtfoship.ts";
 import type { LogShipper } from "./logship.ts";
 import { ENGAGE_ACTIVITIES, ENGAGE_EVENTS, engageBucket, engageFor } from "../shared/engage.ts";
 import { EngageStats } from "./engageStats.ts";
@@ -215,7 +216,10 @@ export class Hub {
       if (!existsSync(this.eventsPath) || statSync(this.eventsPath).size < 64 * 1024 * 1024) return;
       const tail = keepTail ? readFileSync(this.eventsPath, "utf8").split("\n").filter(Boolean).slice(-50_000).join("\n") + "\n" : "";
       renameSync(this.eventsPath, this.eventsPath + ".1");
-      if (tail) writeFileSync(this.eventsPath, tail);
+      if (tail) {
+        writeFileSync(this.eventsPath, tail);
+        writeFileSync(tailNote(this.eventsPath), JSON.stringify({ head: createHash("sha256").update(tail.slice(0, tail.indexOf("\n"))).digest("hex").slice(0, 16), bytes: Buffer.byteLength(tail) }));
+      }
     } catch { /* keep serving */ }
   }
 
@@ -525,6 +529,7 @@ export class Hub {
   allowlist(client: string, actor: string): void {
     if (!this.allow.includes(client)) this.allow.push(client);
     this.save();
+    this.gtfoHook?.forget(client);
     const p = this.profiles.get(client);
     if (p) { p.allowlisted = true; p.state = "normal"; }
     this.ingest([mkEvent("control", { event: "operator_allowlist", client, actor })]);
@@ -538,6 +543,7 @@ export class Hub {
     if (p.allowlisted) throw new HubError(409, "client is allowlisted: it is already treated as normal");
     if (p.state === "normal") throw new HubError(409, "client is already normal");
     const ts = new Date(this.now()).toISOString();
+    this.gtfoHook?.forget(client);
     this.pushPromotion(client, "normal", "operator_reset", ts);
     this.ingest([{ ...mkEvent("control", { event: "operator_reset", client, actor, from: p.state, detail: reason }), ts }]);
   }
@@ -996,6 +1002,9 @@ export class GtfoHook {
   private readonly leadup: { flush(client: string): GtfoLeadupEntry[] };
   private readonly log: (s: string) => void;
   private failing = false;
+  // A containment signal is worth more than one attempt, but a stale one must not fence somebody later.
+  private pending: { path: string; body: unknown; client: string; until: number }[] = [];
+  private timer: NodeJS.Timeout | null = null;
   constructor(config: GtfoConfig, leadupSource: GtfoHook["leadup"], fetchFn: typeof fetch = fetch, log: (s: string) => void = () => {}) {
     this.config = config;
     this.log = log;
@@ -1003,21 +1012,53 @@ export class GtfoHook {
     this.fetchFn = fetchFn;
   }
 
-  // Best effort: ANTEX never blocks on GTFO, but an outage or a refused token gets one log line.
-  private async post(path: string, body: unknown): Promise<void> {
+  /** Nothing about this client is sent any more: an operator reset or allowlisted it. */
+  forget(client: string): void { this.pending = this.pending.filter((p) => p.client !== client); }
+
+  /** Sends what failed before, in order, until something fails again. Signals older than 10 minutes are dropped. */
+  async retry(now = Date.now()): Promise<void> {
+    const late = this.pending.filter((p) => p.until <= now);
+    if (late.length) { this.log(`GTFO relay: gave up on ${late.length} message(s) after 10 minutes, for ${[...new Set(late.map((p) => p.client))].slice(0, 5).join(", ")}`); this.pending = this.pending.filter((p) => p.until > now); }
+    while (this.pending.length) {
+      const p = this.pending[0];
+      if (await this.attempt(p.path, p.body) === "later") break;
+      this.pending = this.pending.filter((x) => x !== p);
+    }
+    this.arm();
+  }
+  private arm(): void {
+    if (!this.pending.length || this.timer) return;
+    this.timer = setTimeout(() => { this.timer = null; void this.retry(); }, 15_000);
+    this.timer.unref();
+  }
+
+  // ANTEX never blocks on GTFO, but an outage or a refused token gets one log line.
+  private async post(path: string, body: unknown, client?: string): Promise<void> {
+    if (await this.attempt(path, body) !== "later" || !client) return;
+    // A newer signal replaces an older one: a late "watch" must not follow a "contain".
+    if (path === "/api/signals/antex") this.pending = this.pending.filter((p) => p.client !== client || p.path !== path);
+    this.pending.push({ path, body, client, until: Date.now() + 600_000 });
+    if (this.pending.length > 500) this.pending.shift();
+    this.arm();
+  }
+  private async attempt(path: string, body: unknown): Promise<"done" | "refused" | "later"> {
+    let status = 0;
     try {
       const r = await this.fetchFn(`${this.config.url.replace(/\/+$/, "")}${path}`, { method: "POST", headers: { "Content-Type": "application/json", "Authorization": `Bearer ${this.config.token}` }, body: JSON.stringify(body), signal: AbortSignal.timeout(10_000) });
+      status = r.status;
       if (!r.ok) throw new Error(`HTTP ${r.status}`);
       if (this.failing) { this.failing = false; this.log("GTFO relay recovered"); }
+      return "done";
     } catch (e) {
       if (!this.failing) this.log(`GTFO relay failed: ${path} ${errorText(e)}`);
       this.failing = true;
+      return status === 400 || status === 413 || status === 422 ? "refused" : "later";
     }
   }
   // Normal requests for the 0-FP replay (at most 500 per request). GTFO wants a client; the replay does not
   // use it, so the address stays here.
   sendBenign(entries: GtfoLeadupEntry[]): Promise<void> { return this.post("/api/ingest/leadup", { client: "benign", antex_state: "normal", entries }); }
-  sendLeadup(client: string, entries: GtfoLeadupEntry[]): Promise<void> { return this.post("/api/ingest/leadup", { client, entries }); }
+  sendLeadup(client: string, entries: GtfoLeadupEntry[]): Promise<void> { return this.post("/api/ingest/leadup", { client, entries }, client); }
 
   async onStateChange(
     client: string,
@@ -1032,7 +1073,7 @@ export class GtfoHook {
     // Taken now: a client can go straight from normal to confirmed (a planted credential), and a second
     // state change can follow while this one is on the wire.
     const entries = this.leadup.flush(client);
-    await this.post("/api/signals/antex", { client, stage, antex_state: to, ...(stage === "contain" ? { indicators: [client] } : {}), evidence });
+    await this.post("/api/signals/antex", { client, stage, antex_state: to, ...(stage === "contain" ? { indicators: [client] } : {}), evidence }, client);
     if (entries.length) await this.sendLeadup(client, entries);
   }
 }

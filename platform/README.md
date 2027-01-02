@@ -46,6 +46,9 @@ edge/engine/decoys --events--> control (ingest) --sync every 2 s--> edges: signe
 | `ANTEX_XFF_ORDER` | edge | `rightmost`: walk `x-forwarded-for` from the right, skip trusted proxies, take the first other address. `leftmost` (default without a wizard record, the behaviour of older versions): take the first entry, which a client can forge when a proxy appends to the header. New installs get `rightmost` from the wizard. List every proxy in `ANTEX_TRUST_XFF` before switching: an unlisted one becomes the client for everybody behind it. Event `xff_ambiguous` says that the two differ here |
 | `ANTEX_CONTROL_URL` over `https` | edge/engine/decoys | for a private or self-signed console certificate set `NODE_EXTRA_CA_CERTS=<pem>`; the certificate needs the URL's host or IP as a SAN |
 | `ANTEX_LOKI_URL` | control | optional: push every event to this Loki (`/loki/api/v1/push`, ECS JSON lines, labels `service="antex"`, `engagement`, `component`, `antex_state`). Planted secrets are masked. Up to 20000 lines wait during an outage; `events.jsonl` stays the record. No authentication: use a private network |
+| `ANTEX_GTFO_URL`, `ANTEX_GTFO_TOKEN` | control | GTFO's address and its ingest token (default: ANTEX's own ingest token). Turns on containment signals, lead-up and the event record. For a self-signed GTFO certificate set `NODE_EXTRA_CA_CERTS` |
+| `ANTEX_GTFO_TELEMETRY` | control | `0` keeps the event record here and sends only signals and lead-up. Default on with `ANTEX_GTFO_URL` |
+| `ANTEX_ARTREKHA_URL`, `ANTEX_ARTREKHA_TOKEN`, `ANTEX_TRADECRAFT_TOKEN` | control | intel cycle with ARTREKHA, see `docs/INTEL-CYCLE.md`. Default off |
 | `ANTEX_BENIGN_SAMPLE` | control | `1` (with `ANTEX_GTFO_URL`): edges also sample requests of `normal` clients for GTFO's false-positive replay, which needs 100 of them before any profile can pass. Same sanitized fields as the lead-up, without the client address; one per fingerprint (header names, user agent, JA3/JA4) and hour, at most 3000 a day per edge, held 10 minutes and dropped if the client was promoted meanwhile. A patient attacker who stays `normal` can enter this set, which makes GTFO refuse a rule, never add one |
 | `ANTEX_REQUIRE_SIGNED_CONTENT` | engine | `1`: the engine serves only a template and personas with a two-person signature (Learn > Engine content) and does not start listening until the template and one persona are signed. The `signed` flag in `engine.json` then counts for nothing. Default: the console shows the status, nothing is enforced |
 | `ANTEX_BOOTSTRAP_USERS` | control | `name:role:password,...` (skips the wizard) |
@@ -87,6 +90,7 @@ Session cookie or `Bearer <session>`. Auth contract shared with ARTREKHA: `/api/
 `/api/policy/history`, `/api/policy/versions/:hash[/restore]`, `/api/policy/wizard[/preview|/submit]` (operator), `/api/mode`,
 `/api/canaries`, `/api/events`, `/api/export/ecs`, `/api/respond`, `/api/learn`,
 `/api/learn/candidates[/:id/sign]`, `/api/engine/content/propose` (operator), `/api/listeners`, `/api/narrative`, `/api/users`, `/api/users/:name/role`, `DELETE /api/users/:name` (admin; last admin protected).
+Intel cycle: `/api/tradecraft`, `/api/tradecraft/inbox` (ARTREKHA's token or operator), `/api/tradecraft/inbox/review` (approver).
 Machine token: `/api/ingest`, `/api/edge/sync`, `/api/canary/hit`.
 
 ## Protected app options (policy)
@@ -141,6 +145,14 @@ time, method, path, query and header names, user agent, TLS fingerprints, status
 and query keys of 32 or more token characters become `{token}`. The control plane relays this to GTFO and
 does not store it.
 
+Signals that fail are repeated every 15 seconds for at most 10 minutes, and dropped when an operator resets or allowlists the
+client: a late signal must not fence somebody who was cleared.
+
+**Event record (GTFO SPEC 3.4).** The control plane also sends every line of `events.jsonl` to GTFO, which keeps it in its log store for
+detection rules. The log is the cache: the read position is in `events.jsonl.gtfo`, so an outage or a restart loses nothing until the log has
+rotated twice, and then the gap is reported. Planted secrets are masked and token-like path segments become `{token}`. Requests of `normal`
+clients are not in the record. Use `ANTEX_LOKI_URL` only without GTFO; with both, each event is stored twice.
+
 ## Decoy protocols (`src/decoys/deep.ts`, `src/decoys/sshd.ts`)
 
 Every decoy speaks its service's real protocol in both modes, so neither a scanner nor an agent can tell
@@ -149,9 +161,9 @@ service makes it `confirmed` (RoE 3). Passwords are never stored (keyed hash + l
 
 | Service | `observe`: a locked service, refuses everyone | `deceive`: open, backed by the engine's world |
 |---|---|---|
-| SSH (ssh2) | persona OpenSSH banner, per-node host key, `publickey,password`, "Permission denied" after a 1.2 s fail delay, cut off after 6 tries | password login (root only with a planted password, like `PermitRootLogin prohibit-password`), interactive shell with history, `exec`, SFTP (list, get, put; mkdir/rm refused) |
+| SSH (ssh2) | persona OpenSSH banner, per-node host key, `publickey,password`, "Permission denied" after a 1.2 s fail delay, cut off after 6 tries | password login (root only with a planted password, like `PermitRootLogin prohibit-password`), interactive shell with history, `exec` with piped input, SFTP with OpenSSH's extensions. `sshwire.ts` corrects what `ssh2` sends differently from OpenSSH. Forwarding is refused |
 | Redis | `requirepass`: `NOAUTH` / `WRONGPASS`, connection stays open | RESP and inline commands from the world; exploit commands recorded |
-| FTP | vsftpd 3.0.3: `530 Login incorrect` after a delay, disconnect after 3 failures | vsftpd command set: PASV/EPSV, PORT/EPRT to the client's own address only, REST, MDTM, SIZE, STAT, uploads into the world, transfers paced like a slow disk |
+| FTP | vsftpd 3.0.3: `530 Login incorrect` after a delay, disconnect after 3 failures | vsftpd command set: PASV/EPSV, PORT/EPRT to the client's own address only, REST, MDTM, SIZE, STAT, uploads into the world, transfers paced like a slow disk; an anonymous login is locked into `/srv/ftp` |
 | MCP | OAuth-protected resource: `401` + `WWW-Authenticate` with resource metadata; the authorization server takes no sign-ins | Streamable HTTP: initialize (version negotiation), ping, tools, notifications `202`, GET `405`, DELETE |
 | HTTP | the persona site, sign-ins refused | the persona site behind a full edge (every edge tactic) |
 | PostgreSQL (`pg.ts`) | `28P01 password authentication failed` | weak/planted logins; simple + extended query protocol over the world's tables; `COPY ... FROM PROGRAM` (PG_MEM / JINX-0126) runs for the `postgres` superuser only |
@@ -175,6 +187,19 @@ intrusion via Langflow, MinIO and MySQL, and KEV entries for Langflow and Tomcat
 What the attacker reads in `deceive` comes from antex-engine (per node and attacker, shared across all
 services on the node): the persona world, honeytokens, LLM expansion within the node's budget, latency
 shaping, red herrings and mutation.
+
+### What a careful attacker can still notice
+
+- **SSH fingerprint.** `ssh2` lacks some OpenSSH key exchanges and MACs and does not announce host keys after login, so a
+  detailed fingerprint (HASSH) does not match. The algorithm lists per OpenSSH version in `sshwire.ts` were not
+  compared with a live server of each version.
+- **Keys and hashes.** Private SSH keys and password hashes on the host are made up and do not validate.
+- **Scripts.** Python and Perl run only short scripts.
+- **CentOS with Apache or nginx** still shows Debian's names (`apache2`, `www-data`). The shipped CentOS persona runs Tomcat.
+- **The shell is an imitation.** An unusual enough command finds a gap.
+
+A new decoy or command needs a test that it agrees with the rest of the host: `engine/test/tells.test.ts`,
+`platform/test/web_tells.test.ts`, `platform/test/ssh_tells.test.ts`.
 
 ## Tests
 

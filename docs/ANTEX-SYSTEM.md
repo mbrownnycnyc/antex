@@ -85,7 +85,7 @@ serve, and the event emitter feeds outcomes back on the belief ladder.
 | `antex-edge` | reverse proxy in front of protected apps: per-client state machine, routing, breadcrumbs for suspects only; fails open to the real app |
 | shadow | per-attacker clone with a seeded virtual filesystem and database so re-checks agree; decoy vulnerabilities and honeytokens that work only here |
 | deception engines | flag-trail narrative, tarpit (bottomless pagination, 429 shaping, slow drip), sponge (token-dense, well-formed data). **Built:** `antex-engine` (`engine/`, section 5.1) |
-| decoy listeners | SSH (Cowrie), FTP, Redis, S3-compatible, MCP decoy server, A2A card |
+| decoy listeners | 16 kinds, among them SSH, FTP, Redis, S3-compatible, SQL databases, SMB, RDP and an MCP decoy server. **Built** in `platform/src/decoys`, without Cowrie; list in `platform/README.md` |
 | control plane | signed deception policy (two people), lure catalogue, canary registry, attacker profiles |
 | telemetry | ECS events with ATLAS tags to the SIEM |
 | `antex-respond` | on confirmation: revoke sessions and tokens, rotate touched secrets, block at the edge, verify the next request fails |

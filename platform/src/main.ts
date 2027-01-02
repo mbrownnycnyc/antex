@@ -31,6 +31,8 @@ import { AddressManager } from "./decoys/addresses.ts";
 import { llmFromEnv } from "../../engine/src/llm.ts";
 import { createOrigin } from "./demo/origin.ts";
 import { contentItems } from "./shared/content.ts";
+import { GtfoShipper } from "./control/gtfoship.ts";
+import { Tradecraft } from "./control/tradecraft.ts";
 import { LogShipper } from "./control/logship.ts";
 import { HttpLink, LocalLink, type Link } from "./shared/link.ts";
 import { mkEvent, type AntexEvent } from "./shared/events.ts";
@@ -86,14 +88,24 @@ async function startControl(): Promise<Hub> {
   if (gtfoUrl && gtfoToken) {
     hub.gtfoHook = new GtfoHook({ url: gtfoUrl, token: gtfoToken }, hub.leadup, fetch, log);
     log(`GTFO hook: ${gtfoUrl}`);
+    if (env("ANTEX_GTFO_TELEMETRY", "1") !== "0") new GtfoShipper({ url: gtfoUrl, token: gtfoToken, eventsPath: join(dataDir, "events.jsonl"), log }).start();
   }
   const lokiUrl = env("ANTEX_LOKI_URL");
   if (lokiUrl) { hub.shipper = new LogShipper({ url: lokiUrl, engagement: () => hub.policy()?.engagement ?? "none", log }); log(`log shipping: ${lokiUrl}`); }
   hub.benignSample = env("ANTEX_BENIGN_SAMPLE") === "1";
   if (hub.benignSample && !hub.gtfoHook) log("WARNING: ANTEX_BENIGN_SAMPLE needs ANTEX_GTFO_URL; no samples are sent");
+  // Intel cycle with ARTREKHA (docs/INTEL-CYCLE.md): drafts of what is in force go out, drafts come in.
+  const artrekhaUrl = env("ANTEX_ARTREKHA_URL")?.replace(/\/+$/, ""), artrekhaToken = env("ANTEX_ARTREKHA_TOKEN");
+  if (!!artrekhaUrl !== !!artrekhaToken) log("WARNING: ANTEX_ARTREKHA_URL and ANTEX_ARTREKHA_TOKEN must be set together; no drafts are sent");
+  if ((env("ANTEX_TRADECRAFT_TOKEN")?.length ?? 16) < 16) { log("fatal: ANTEX_TRADECRAFT_TOKEN must be at least 16 characters"); process.exit(2); }
+  const tradecraft = new Tradecraft({
+    path: join(dataDir, "tradecraft.json"), policy: () => hub.policy(), log, ...(artrekhaUrl && artrekhaToken ? { peer: { url: artrekhaUrl, token: artrekhaToken } } : {}),
+    emit: (event, detail, actor) => hub.ingest([mkEvent("control", { event, client: "control", detail, actor })]),
+  });
+  if (artrekhaUrl && artrekhaToken) { void tradecraft.sync(); setInterval(() => void tradecraft.sync(), 60_000).unref(); log(`intel cycle: drafts go to ${artrekhaUrl}`); }
   process.on("exit", () => hub.engage.flush());
   if (hub.stateWarning) { log(`WARNING: ${hub.stateWarning}`); hub.ingest([mkEvent("control", { event: "state_quarantined", client: "control", detail: hub.stateWarning })]); }
-  const { server, accounts, ensureSetupToken } = createControl(hub, { dataDir, ingestToken: S.ingestToken, webDir: join(ROOT, "web", "dist"), features, log, tls,
+  const { server, accounts, ensureSetupToken } = createControl(hub, { tradecraft, tradecraftToken: env("ANTEX_TRADECRAFT_TOKEN"), dataDir, ingestToken: S.ingestToken, webDir: join(ROOT, "web", "dist"), features, log, tls,
     // Exit after a delete/restore request: Docker (restart: unless-stopped) starts the console again and the
     // request is applied first thing. Run by hand, start it again yourself.
     restart: () => { log("exiting to apply the data request; restart: unless-stopped brings the console back"); process.exit(0); } });

@@ -72,3 +72,8 @@ secrets = {
 
 # Optional pinned policy signing public key (PEM):
 # policy_pubkey = ""
+
+# ---- GTFO (optional) ---------------------------------------------------------------------
+# gtfo_url     = "https://gtfo.example.lan:8960"
+# gtfo_token   = "CHANGE_ME_gtfo_ingest_token"
+# gtfo_ca_file = "/data/tls/gtfo.crt" # copy GTFO's self-signed certificate there
