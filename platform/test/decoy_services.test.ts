@@ -59,6 +59,11 @@ test("postgres deceive: weak login, catalogs and data, extended protocol, COPY F
   assert.equal((await pgQuery(c, "drop table payments")).code, "55P03", "the extortion step fails, as on a locked table");
   const copy = await pgQuery(c, "CREATE TABLE cmd_exec(cmd_output text); COPY cmd_exec FROM PROGRAM 'id'; SELECT * FROM cmd_exec");
   assert.deepEqual(copy.tags, ["CREATE TABLE", "COPY 1", "SELECT 1"]);
+  // A line of quotes, brackets or spaces must not keep the process busy.
+  for (const q of ["create table x (a text); insert into x values (" + "'".repeat(5_001), "create table y (" + "(".repeat(200_000), "select " + " ".repeat(200_000) + "a"]) {
+    const t = Date.now(); await pgQuery(c, q); assert.ok(Date.now() - t < 2_000, `${q.slice(0, 40)}: ${Date.now() - t} ms`);
+  }
+  assert.deepEqual((await pgQuery(c, "create table z (a int, b text); insert into z values (1,'a'),(2,'it''s (x)'); select * from z")).rows, [["1", "a"], ["2", "it's (x)"]]);
   assert.match(copy.rows[0][0]!, /^uid=\d+\(postgres\)/);
   assert.ok(exploited(on, "pg_copy_program"));
   c.s.destroy();

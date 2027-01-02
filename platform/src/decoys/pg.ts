@@ -56,10 +56,10 @@ export function pgDecoy(ctx: DeepCtx, mode: Mode): (sock: Socket) => void {
       if (!q.trim()) return { kind: "empty" };
       b.emit({ event: "decoy_command", command: q.slice(0, 200) });
       const create = /^create\s+(?:temp(?:orary)?\s+)?table\s+(?:if\s+not\s+exists\s+)?"?(\w+)"?\s*\(\s*"?(\w+)"?/i.exec(q);
-      if (create) { if (local.has(create[1].toLowerCase())) return { kind: "error", code: "42P07", msg: `relation "${create[1]}" already exists` }; local.set(create[1].toLowerCase(), { cols: [...q.slice(q.indexOf("(") + 1).replace(/\([^)]*\)/g, "").matchAll(/(?:^|,)\s*"?(\w+)"?\s+\w/g)].map((m) => m[1]).filter((c) => !/^(primary|unique|constraint|foreign|check)$/i.test(c)), rows: [] }); return { kind: "tag", tag: "CREATE TABLE" }; }
+      if (create) { if (local.has(create[1].toLowerCase())) return { kind: "error", code: "42P07", msg: `relation "${create[1]}" already exists` }; local.set(create[1].toLowerCase(), { cols: [...q.slice(q.indexOf("(") + 1).replace(/\([^()]*\)/g, "").matchAll(/(?:^|,)\s*"?(\w+)"?\s+\w/g)].map((m) => m[1]).filter((c) => !/^(primary|unique|constraint|foreign|check)$/i.test(c)), rows: [] }); return { kind: "tag", tag: "CREATE TABLE" }; }
       const mine = (n: string) => local.get(n.toLowerCase());
       const ins = /^insert\s+into\s+"?(\w+)"?\s*(?:\([^)]*\)\s*)?values\s*([\s\S]+)$/i.exec(q);
-      if (ins && mine(ins[1])) { const rows = [...ins[2].matchAll(/\(((?:[^()']|'(?:[^']|'')*')*)\)/g)].map((m) => [...m[1].matchAll(/\s*('(?:[^']|'')*'|[^,]+)\s*(?:,|$)/g)].map((x) => (/^null$/i.test(x[1].trim()) ? null : x[1].trim().replace(/^'|'$/g, "").replace(/''/g, "'")))); mine(ins[1])!.rows.push(...rows); return { kind: "tag", tag: `INSERT 0 ${rows.length}` }; }
+      if (ins && mine(ins[1])) { const rows = [...ins[2].matchAll(/\(((?:[^()']|'(?:[^']|'')*'(?!'))*)\)/g)].map((m) => [...m[1].matchAll(/\s*('(?:[^']|'')*'|[^,]+)\s*(?:,|$)/g)].map((x) => (/^null$/i.test(x[1].trim()) ? null : x[1].trim().replace(/^'|'$/g, "").replace(/''/g, "'")))); mine(ins[1])!.rows.push(...rows); return { kind: "tag", tag: `INSERT 0 ${rows.length}` }; }
       const wipe = /^(?:delete\s+from|truncate(?:\s+table)?)\s+"?(\w+)"?$/i.exec(q);
       if (wipe && mine(wipe[1])) { const n = mine(wipe[1])!.rows.length; mine(wipe[1])!.rows = []; return { kind: "tag", tag: /^t/i.test(q) ? "TRUNCATE TABLE" : `DELETE ${n}` }; }
       const load = /^copy\s+"?(\w+)"?(?:\s*\([^)]*\))?\s+from\s+'((?:[^']|'')*)'/i.exec(q);
@@ -75,7 +75,7 @@ export function pgDecoy(ctx: DeepCtx, mode: Mode): (sock: Socket) => void {
         t.rows.push(...lines.map((l) => [l]));
         return { kind: "tag", tag: `COPY ${lines.length}` };
       }
-      const sel = /^select\s+([^()]+?)\s+from\s+"?(\w+)"?\s*(?:limit\s+\d+)?$/i.exec(q), cnt = /^select\s+count\(\*\)\s+from\s+"?(\w+)"?$/i.exec(q);
+      const sel = q.length > 1_000 ? null : /^select\s+([^()]+?)\s+from\s+"?(\w+)"?\s*(?:limit\s+\d+)?$/i.exec(q), cnt = /^select\s+count\(\*\)\s+from\s+"?(\w+)"?$/i.exec(q);
       if (cnt && mine(cnt[1])) return { kind: "rows", cols: ["count"], types: ["int8"], rows: [[String(mine(cnt[1])!.rows.length)]], tag: "SELECT 1" };
       if (sel && local.has(sel[2].toLowerCase())) { const t = local.get(sel[2].toLowerCase())!; const at = sel[1].trim() === "*" ? t.cols.map((_c, i) => i) : sel[1].split(",").map((c) => t.cols.findIndex((x) => x.toLowerCase() === c.trim().replace(/"/g, "").toLowerCase())); if (at.includes(-1)) return { kind: "error", code: "42703", msg: `column "${sel[1].split(",")[at.indexOf(-1)].trim()}" does not exist` }; return { kind: "rows", cols: at.map((i) => t.cols[i]), rows: t.rows.map((r) => at.map((i) => r[i] ?? null)), tag: `SELECT ${t.rows.length}` }; }
       const drop = /^drop\s+table\s+(?:if\s+exists\s+)?"?(\w+)"?$/i.exec(q);

@@ -19,7 +19,7 @@ const kv = async (...args: string[]) => eng.sessions.kv(node, ctx, { args });
 test("shell grammar: lists, pipes, loops, substitution, redirection and here-documents", async () => {
   for (const [cmd, want] of [
     ["for i in 1 2 3; do echo $((i*i)); done", "1\n4\n9\n"], ["false || echo no && echo yes", "no\nyes\n"], ["echo a b c | wc -w", "3\n"], ["x=5; echo ${x}y", "5y\n"], ["echo $(echo inner | tr a-z A-Z)", "INNER\n"],
-    ["echo one > /tmp/t1; echo two >> /tmp/t1; cat /tmp/t1", "one\ntwo\n"], ["cat <<X\nhi $((1+1))\nX", "hi 2\n"], ["if [ -f /etc/passwd ]; then echo y; else echo n; fi", "y\n"], ["ls /nope 2>/dev/null; echo $?", "2\n"], ["(cd /tmp; pwd); pwd", "/tmp\n/root\n"], ["echo {1..3}", "1 2 3\n"],
+    ["echo one > /tmp/t1; echo two >> /tmp/t1; cat /tmp/t1", "one\ntwo\n"], ["cat <<X\nhi $((1+1))\nX", "hi 2\n"], ["cat <<X\na \"b\" c\\\"d \\\\ e\nX", "a \"b\" c\\\"d \\ e\n"], ["if [ -f /etc/passwd ]; then echo y; else echo n; fi", "y\n"], ["ls /nope 2>/dev/null; echo $?", "2\n"], ["(cd /tmp; pwd); pwd", "/tmp\n/root\n"], ["echo {1..3}", "1 2 3\n"],
   ] as const) assert.equal(await out(cmd), want, cmd);
 });
 

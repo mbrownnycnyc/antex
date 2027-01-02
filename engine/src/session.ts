@@ -333,7 +333,7 @@ export class SessionEngine {
     if (first && !word.includes("/")) { const c = commandsOf(w.os); return { word, names: word ? [...new Set([...c.bin, ...c.sbin, "cd", "echo", "exit", "export", "history", "alias", "logout", "pwd", "set", "source", "type", "unset"])].filter((x) => x.startsWith(word)).sort().map((x) => x + " ") : [] }; }
     const cut = word.lastIndexOf("/") + 1, home = account(who.user, this.d.cast).home, dir = normPath((word.slice(0, cut) || ".").replace(/^~(?=\/)/, home), who.cwd), base = word.slice(cut);
     if (!w.isDir(dir) || w.denied(dir)) return { word, names: [] };
-    return { word, names: w.list(dir).filter((n) => n.startsWith(base) && (base.startsWith(".") || !n.startsWith("."))).sort().map((n) => word.slice(0, cut) + n.replace(/([ '"()&;])/g, "\\$1") + (w.isDir(`${dir === "/" ? "" : dir}/${n}`) ? "/" : " ")) };
+    return { word, names: w.list(dir).filter((n) => n.startsWith(base) && (base.startsWith(".") || !n.startsWith("."))).sort().map((n) => word.slice(0, cut) + n.replace(/([\\ '"()&;])/g, "\\$1") + (w.isDir(`${dir === "/" ? "" : dir}/${n}`) ? "/" : " ")) };
   }
 
   async fsList(node: NodeSpec, ctx: SessionCtx, q: { path: string; user?: string }): Promise<{ entries?: FsEntry[]; self?: FsEntry; error?: string }> {

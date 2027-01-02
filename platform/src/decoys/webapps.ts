@@ -458,7 +458,7 @@ export function jenkinsDecoy(ctx: DeepCtx, mode: Mode): HttpServer {
       const cmd = extractCommand(script);
       b.used("jenkins script console");
       b.emit({ event: "decoy_exploit", technique: "jenkins_script_console", command: (cmd ?? script).slice(0, 200) });
-      const f = await facts(ctx), sum = /^\s*(?:println\s*\(?)?\s*(\d{1,9})\s*([-+*])\s*(\d{1,6})\s*\)?\s*;?\s*$/.exec(script), known = /^\s*(?:println\s*\(?)?\s*(?:(Jenkins\.(?:instance|get\(\))\.version|Jenkins\.VERSION)|(InetAddress\.(?:localHost|getLocalHost\(\))\.(?:hostName|getHostName\(\)))|(System\.getProperty\(["']user\.name["']\)))\s*\)?\s*;?\s*$/.exec(script);
+      const f = await facts(ctx), one = script.slice(0, 1_000), sum = /^\s*(?:println\s*\(?)?\s*(\d{1,9})\s*([-+*])\s*(\d{1,6})\s*\)?\s*;?\s*$/.exec(one), known = /^\s*(?:println\s*\(?)?\s*(?:(Jenkins\.(?:instance|get\(\))\.version|Jenkins\.VERSION)|(InetAddress\.(?:localHost|getLocalHost\(\))\.(?:hostName|getHostName\(\)))|(System\.getProperty\(["']user\.name["']\)))\s*\)?\s*;?\s*$/.exec(one);
       const value = sum ? String(sum[2] === "+" ? Number(sum[1]) + Number(sum[3]) : sum[2] === "-" ? Number(sum[1]) - Number(sum[3]) : Number(sum[1]) * Number(sum[3])) : known ? (known[1] ? "2.462.3" : known[2] ? f.short : "jenkins") : null;
       const printed = value !== null ? (/println/.test(script) ? value : `Result: ${value}`) : [...script.matchAll(/println\s*\(?\s*["']([^"']*)["']/g)].map((m) => m[1]).join("\n");
       const r = cmd ? await shell(ctx, client, cmd, "jenkins") : { stdout: printed ? printed + "\n" : "", stderr: "", exit_code: 0 };

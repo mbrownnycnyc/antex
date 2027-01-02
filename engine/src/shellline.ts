@@ -103,7 +103,9 @@ function takeDocs(src: string, docs: string[]): string {
   return out.join("\n");
 }
 // The text an unquoted here-document or here-string becomes.
-const expandText = (t: string, w: World): string => t.split("\n").map((l) => wordsOf(`"${l.replace(/(["])/g, "\\$1")}"`, w)?.[0] ?? "").join("\n");
+// In a here-document a quote is an ordinary character, also after a backslash, which then stays.
+const quoteDoc = (l: string): string => l.replace(/\\\\|\\?"/g, (m) => (m === "\\\\" ? m : m === '"' ? '\\"' : '\\\\\\"'));
+const expandText = (t: string, w: World): string => t.split("\n").map((l) => wordsOf(`"${quoteDoc(l)}"`, w)?.[0] ?? "").join("\n");
 
 async function substitute(cmd: string, go: (inner: string) => Promise<LineOut>): Promise<string> {
   let out = "", dq = false;
@@ -166,7 +168,7 @@ async function compound(src: string, env: Env, cwd: string, tty: boolean, depth:
   }
   if (kind === "case") {
     const m = /^case\s+(\S+)\s+in\s*([\s\S]*?)\s*esac$/.exec(src), w = env.world(cwd, false, env.vars), v = m ? wordsOf(await substitute(m[1], go), w)?.[0] ?? "" : "";
-    for (const arm of (m?.[2] ?? "").split(";;")) { const a = /^\s*\(?([^)]*)\)([\s\S]*)$/.exec(arm); if (a && a[1].split("|").some((p) => new RegExp("^" + p.trim().slice(0, 100).replace(/^["']|["']$/g, "").replace(/[.+^${}()\\]/g, "\\$&").replace(/\*+/g, ".*").replace(/\?/g, ".") + "$").test(v))) return go(a[2]); }
+    for (const arm of (m?.[2] ?? "").split(";;")) { const a = /^\(?([^)]*)\)([\s\S]*)$/.exec(arm.trimStart()); if (a && a[1].split("|").some((p) => new RegExp("^" + p.trim().slice(0, 100).replace(/^["']|["']$/g, "").replace(/[.+^${}()\\]/g, "\\$&").replace(/\*+/g, ".*").replace(/\?/g, ".") + "$").test(v))) return go(a[2]); }
     return acc;
   }
   const d = at("do");
@@ -295,7 +297,8 @@ async function stage(raw0: string, env: Env, cwd: string, tty: boolean, depth: n
     const end = close.at + close.word.length, io = takeInput(raw0.slice(end), env, w);
     return io.error ? ran({ stderr: io.error, exit_code: 1 }) : compound(raw0.slice(0, end), env, cwd, tty, depth, io.input ?? stdin0);
   }
-  const group = /^(\((?!\()|\{\s)\s*([\s\S]*?)[;\s]*[)}]$/.exec(raw0);
+  const group = /^(\((?!\()|\{\s)([\s\S]*)[)}]$/.exec(raw0);
+  if (group) { let n = group[2].length; while (n && /[;\s]/.test(group[2][n - 1])) n--; group[2] = group[2].slice(0, n).trimStart(); }
   if (group) { const sh = raw0[0] === "(", r = await runLine(group[2], sh ? { ...env, vars: { ...env.vars } } : env, cwd, tty, depth + 1, stdin0); return sh ? { ...r, cwd } : r; }
   const io = takeInput(raw0, env, w), raw = io.cmd.trim(), stdin = io.input ?? stdin0;
   if (io.error) return ran({ stderr: io.error, exit_code: 1 });
