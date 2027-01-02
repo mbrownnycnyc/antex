@@ -198,7 +198,7 @@ test("sandbox: HTTP submission reaches the operator's sandbox and logs its task 
 });
 
 test("sandbox: a public scanning service is refused, private and container names are fine", () => {
-  for (const h of ["10.1.2.3", "127.0.0.1", "172.16.62.10", "172.20.0.4", "cape", "cape.lab.internal", "[fd00::1]"]) assert.ok(privateAddress(h), h);
+  for (const h of ["10.1.2.3", "127.0.0.1", "172.16.2.10", "172.20.0.4", "cape", "cape.lab.internal", "[fd00::1]"]) assert.ok(privateAddress(h), h);
   for (const h of ["8.8.8.8", "www.example.com", "172.32.0.1", "[2001:db8::1]"]) assert.ok(!privateAddress(h), h);
   assert.equal(sandboxFromEnv({}, () => ""), null);
   assert.throws(() => sandboxFromEnv({ ANTEX_SANDBOX_URL: "https://scan.example.com/api" }, () => ""), /not a private address/);
