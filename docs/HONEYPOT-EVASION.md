@@ -79,16 +79,31 @@ matters most. Two classes of surface exist, and only the first must be indisting
 
 ## Limits that remain
 
-- **Exact SSH HASSH.** The offered algorithm set is now pinned to OpenSSH 8.9p1's and tested, but
-  `ssh2` cannot implement OpenSSH 8.9's first key exchange (`sntrup761x25519-sha512@openssh.com`) and
-  does not re-announce host keys after login, so the HASSH is close, not byte-identical. A detector
-  that knows the real HASSH for the claimed version can still distinguish the two; closing that needs
-  a real OpenSSH front or a wire-level proxy, not `ssh2`. That detector is exactly what we contribute
-  back to ARTEX (the co-evolution loop).
-- **Wildcard DNS / search-engine labels.** The L7 catch-all analog is handled (above), but SECPTX's
-  DNS-level random-subdomain probe, and CyberStrikeAI's ZoomEye/FOFA/Shodan honeypot-label filter,
-  are below layer 7 and outside ANTEX's edge; they belong to how the decoy is placed and to GTFO
-  detection, not to ANTEX's served content.
+Every layer-7 item the articles describe is implemented and tested above. What is left is not
+unaddressed work but items that provably sit at a layer ANTEX does not own; each is named here with
+where it is actually handled, so "in full" means *in full at ANTEX's layer*, not a claim of
+invisibility.
+
+- **Exact SSH HASSH** -- *architectural, out of reach with the one runtime dependency.* HASSHServer
+  is the MD5 of the server's `kex;cipher;mac;compression` name-lists. The offered set is pinned to
+  OpenSSH 8.9p1's and tested, but `ssh2` does not implement OpenSSH's `umac-*` MACs (`node_modules/
+  ssh2/lib/protocol/kex.js`: "if OpenSSH's `umac-*` MACs are ever supported...") nor its first kex
+  `sntrup761x25519-sha512@openssh.com`. OpenSSH's default MAC list begins with
+  `umac-64-etm@openssh.com,umac-128-etm@openssh.com`, so the MAC name-list -- which HASSH hashes --
+  can never match any modern OpenSSH. A byte-identical HASSH therefore needs a real OpenSSH front or
+  a wire-level proxy, which would break ANTEX's single-dependency (`ssh2`) design. Handled instead by
+  the co-evolution loop: this residual is shipped as an active ARTEX detector (a HASSH-vs-banner
+  check, `docs/traffic-decoy-detection-roadmap.md` in the fleet's ARTEX), so the gap is measured
+  rather than hidden.
+- **Wildcard DNS** -- *deployment layer (DNS zone), not served content.* Whether a random
+  `artex-<n>-<n>` subdomain resolves is a property of the decoy's DNS zone, which ANTEX's L7 edge
+  never sees. The served-content analog (a catch-all Host) is handled above. The zone itself is a
+  placement concern (do not wildcard the decoy's DNS), tracked with ARTREKHA's infrastructure-hygiene
+  OPSEC checks, not here.
+- **Search-engine / scanner labels** -- *third-party databases, a detection-side concern.* A ZoomEye/
+  FOFA/Shodan/Censys honeypot tag on an IP is a classification those services made, outside any
+  request ANTEX answers. It is addressed by IP and naming hygiene at deployment (again the ARTREKHA
+  OPSEC checks) and by GTFO on the containment/detection side, not by ANTEX's edge.
 - **Commercial / high-interaction detection.** The detectors' own authors concede static signatures
   are ineffective against products with no public fingerprint; ANTEX's value there is behavioural
   consistency, measured in the purple-team loop, not a promise of invisibility.
