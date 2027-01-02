@@ -155,14 +155,14 @@ function stubApp(): RequestListener {
   };
 }
 
-async function harness(): Promise<{ url: string; close: () => void }> {
+async function harness(): Promise<{ url: string; classifier: Classifier; close: () => void }> {
   const os = createServer(stubApp());
   const protectedApp: ProtectedApp = { name: "shop", listen: "127.0.0.1:0", real_origin: `http://127.0.0.1:${await listen(os)}` };
   const policy = { ...parsePolicy(policyText), mode: "deceive" as ModuleMode, protected_apps: [protectedApp] };
   const classifier = new Classifier(policy);
   const edge = createEdge({ app: protectedApp, policy: () => policy, secret: "evasion-secret-0123456789", engineUrl: "http://127.0.0.1:1", edgeToken: "t".repeat(20), sink: () => {}, classifier, learner: new Learner("k"), trustForwardedFrom: ["127.0.0.1"] });
   const port = await listen(edge.server);
-  return { url: `http://127.0.0.1:${port}`, close: () => { for (const s of [edge.server, os]) { s.closeAllConnections(); s.close(); } } };
+  return { url: `http://127.0.0.1:${port}`, classifier, close: () => { for (const s of [edge.server, os]) { s.closeAllConnections(); s.close(); } } };
 }
 
 const BROWSER = "Mozilla/5.0 (Windows NT 10.0) Chrome/130";
@@ -360,4 +360,24 @@ test("Fingerprint derives a stable ETag from the body but keeps per-request ids 
   assert.notEqual(a1.etag, b1.etag, "a different body gets a different ETag");
   assert.match(String(a1.etag), /^"[0-9a-f]{8}"$/, "ETag keeps the observed shape");
   assert.notEqual(a1["x-request-id"], a2["x-request-id"], "x-request-id stays fresh per response");
+});
+
+test("the shadow clone refreshes per-request ids instead of replaying a frozen one", async () => {
+  // A shadow-clone replay must not repeat the real response's cached x-request-id on every serve; a
+  // real backend issues a fresh one each time. (No current ARTEX check flags a frozen id, but it is
+  // the mirrored-but-inert identity that the roadmap's next passive detector targets.)
+  const h = await harness();
+  try {
+    // Warm the fingerprint and fill the clone cache with real public pages.
+    for (const p of ["/", "/a", "/b", "/c", "/d"]) await grab(h.url, p, "198.51.100.5", BROWSER);
+    // A confirmed client with shadow live is served the clone (the harness has no shadow_origin).
+    h.classifier.promote("203.0.113.90", "confirmed", "test", "");
+    const one = await grab(h.url, "/a", "203.0.113.90", AGENT);
+    const two = await grab(h.url, "/a", "203.0.113.90", AGENT);
+    assert.equal(one.status, 200, "confirmed client is served the cloned public page");
+    assert.equal(one.headers.server, "nginx/1.24.0 (Ubuntu)", "the clone keeps the real Server fingerprint");
+    assert.ok("x-request-id" in one.headers && "x-request-id" in two.headers, "the clone carries a request id");
+    assert.notEqual(one.headers["x-request-id"], two.headers["x-request-id"], "each replay issues a fresh request id, not a frozen one");
+    h.close();
+  } catch (e) { h.close(); throw e; }
 });

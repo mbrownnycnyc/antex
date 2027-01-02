@@ -120,6 +120,15 @@ export function createEdge(o: EdgeOpts): Edge {
   const fp = new Fingerprint();
   // Stamp the recurring application headers onto a synthetic response that lacks them.
   const dress = (headers: Record<string, string | string[]>, body?: string): Record<string, string | string[]> => fp.stamp(headers, Math.random, body);
+  // A shadow-clone replay carries the real response's per-request ids frozen in the cache, so every
+  // replay would repeat one x-request-id -- a backend issues a fresh one each time. Drop those ids
+  // (dress regenerates them) and keep the real ETag, which a cache legitimately holds stable.
+  const CLONE_STALE_IDS = new Set(["x-request-id", "x-correlation-id", "x-trace-id", "set-cookie"]);
+  const reclone = (headers: Record<string, string>, body: string): Record<string, string | string[]> => {
+    const fresh: Record<string, string | string[]> = {};
+    for (const [k, v] of Object.entries(headers)) if (!CLONE_STALE_IDS.has(k.toLowerCase())) fresh[k] = v;
+    return dress(fresh, body);
+  };
   // Per-app options follow the signed policy without a restart (listen and origins need one).
   const app = (): ProtectedApp => o.policy()?.protected_apps.find((a) => a.name === o.app.name) ?? o.app;
   const originTimeout = () => (app().origin_timeout_seconds ?? 30) * 1000;
@@ -324,7 +333,7 @@ export function createEdge(o: EdgeOpts): Edge {
         } catch { return log("shadow", 503, send(res, 503, { "content-type": "text/plain" }, "Service Unavailable\n")); }
       }
       const c = cache.get(path) ?? notFound;
-      if (c) return log("shadow_clone", c.status, send(res, c.status, c.headers, c.body));
+      if (c) return log("shadow_clone", c.status, send(res, c.status, reclone(c.headers, c.body.toString()), c.body));
       return log("shadow_clone", 404, send(res, 404, dress({ "content-type": "text/html" }, "<html><head><title>404 Not Found</title></head><body><h1>Not Found</h1></body></html>\n"), "<html><head><title>404 Not Found</title></head><body><h1>Not Found</h1></body></html>\n"));
     }
 
