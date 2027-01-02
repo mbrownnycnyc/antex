@@ -7,18 +7,19 @@
 //           (sysadmin `sa` only), then commands run through the shell emulator, one row per output line.
 import type { Socket } from "node:net";
 import { normaliseIp } from "../edge/classifier.ts";
+import { facts } from "./facts.ts";
 import { base, sealedSecret, type DeepCtx, type Mode } from "./deep.ts";
 import { W } from "./wire.ts";
+import { splitSql } from "./pg.ts";
 
-type EngineSql = { columns?: string[]; rows?: Record<string, unknown>[]; tag?: string; error?: string; code?: string; exploit?: string; stdout?: string };
-const SERVER = "DB-01";
+type EngineSql = { columns?: string[]; rows?: Record<string, unknown>[]; tag?: string; error?: string; code?: string; exploit?: string; stdout?: string; cells?: (string | null)[][]; types?: string[] };
 const COLLATION = Buffer.from([0x09, 0x04, 0xd0, 0x00, 0x34]); // SQL_Latin1_General_CP1_CI_AS
 
 export const decodeTdsPassword = (b: Buffer) => Buffer.from(b.map((x) => { const y = x ^ 0xa5; return ((y << 4) & 0xf0) | (y >> 4); })).toString("utf16le");
 const bvar = (s: string) => new W().u8(s.length).ucs2(s).out();
 const usvar = (s: string) => new W().u16(s.length).ucs2(s).out();
 function token(type: number, body: Buffer): Buffer { return new W().u8(type).u16(body.length).buf(body).out(); }
-const message = (type: 0xaa | 0xab, number: number, state: number, cls: number, text: string) => token(type, new W().u32(number).u8(state).u8(cls).buf(usvar(text)).buf(bvar(SERVER)).buf(bvar("")).u32(1).out());
+const messageFrom = (server: string) => (type: 0xaa | 0xab, number: number, state: number, cls: number, text: string) => token(type, new W().u32(number).u8(state).u8(cls).buf(usvar(text)).buf(bvar(server)).buf(bvar("")).u32(1).out());
 const done = (status: number, cmd: number, rows = 0) => new W().u8(0xfd).u16(status).u16(cmd).u64(rows).out();
 const envchange = (type: number, nv: string, ov: string) => token(0xe3, new W().u8(type).buf(bvar(nv)).buf(bvar(ov)).out());
 
@@ -34,10 +35,11 @@ function packets(type: number, payload: Buffer): Buffer {
   }
   return Buffer.concat(out);
 }
-function rows(cols: string[], data: (string | null)[][]): Buffer {
+function rows(cols: string[], data: (string | null)[][], types: string[] = []): Buffer {
   const w = new W().u8(0x81).u16(cols.length);
-  for (const c of cols) w.u32(0).u16(0x0001).u8(0xe7).u16(8000).buf(COLLATION).buf(bvar(c));
-  for (const r of data) { w.u8(0xd1); for (const v of r) { if (v === null) w.u16(0xffff); else { const x = Buffer.from(v.slice(0, 4000), "utf16le"); w.u16(x.length).buf(x); } } }
+  const whole = (i: number) => (types[i] === "int4" ? 4 : types[i] === "int8" ? 8 : types[i] === "bool" ? 1 : 0); // INTN and BITN; the rest as text
+  cols.forEach((c, i) => { w.u32(0).u16(0x0001); const n = whole(i); if (n) w.u8(n === 1 ? 0x68 : 0x26).u8(n); else w.u8(0xe7).u16(8000).buf(COLLATION); w.buf(bvar(c)); });
+  for (const r of data) { w.u8(0xd1); for (const [i, v] of r.entries()) { const n = whole(i); if (n) { if (v === null) w.u8(0); else { const x = Buffer.alloc(8); x.writeBigInt64LE(BigInt(Math.trunc(Number(v)))); w.u8(n).buf(x.subarray(0, n)); } } else if (v === null) w.u16(0xffff); else { const x = Buffer.from(v.slice(0, 4000), "utf16le"); w.u16(x.length).buf(x); } } }
   return w.buf(done(0x0010, 0xc1, data.length)).out();
 }
 
@@ -47,6 +49,7 @@ export function mssqlDecoy(ctx: DeepCtx, mode: Mode): (sock: Socket) => void {
     const b = base(ctx, "mssql", client);
     b.touched();
     let buf = Buffer.alloc(0), msgType = 0, msgBody: Buffer[] = [], user = "", database = "master", authed = false;
+    let message = messageFrom("");
     let advanced = false, xpOn = false, pendingAdvanced = false, pendingXp = false, busy = Promise.resolve();
     const send = (type: number, payload: Buffer) => { if (!sock.destroyed) sock.write(packets(type, payload)); };
     sock.setTimeout(300_000, () => sock.destroy());
@@ -58,7 +61,8 @@ export function mssqlDecoy(ctx: DeepCtx, mode: Mode): (sock: Socket) => void {
       for (const [t, v] of opts) { head.u8(t).u16be(off).u16be(v.length); data.buf(v); off += v.length; }
       send(0x04, Buffer.concat([head.u8(0xff).out(), data.out()]));
     };
-    const login = (p: Buffer) => {
+    const login = async (p: Buffer) => {
+      message = messageFrom((await facts(ctx)).short.toUpperCase());
       const str = (at: number) => { const o = p.readUInt16LE(at), n = p.readUInt16LE(at + 2); return p.subarray(o, o + n * 2); };
       const host = str(36).toString("utf16le"), app = str(48).toString("utf16le");
       user = str(40).toString("utf16le").slice(0, 64);
@@ -81,9 +85,20 @@ export function mssqlDecoy(ctx: DeepCtx, mode: Mode): (sock: Socket) => void {
         loginack, envchange(4, "4096", "4096"), done(0x0000, 0, 0),
       ]));
     };
+    // A batch holds several statements; each answers in turn, and only the last DONE says there is no more.
     const batch = async (sql: string): Promise<Buffer> => {
-      const q = sql.trim();
-      b.emit({ event: "decoy_command", command: q.slice(0, 200) });
+      b.emit({ event: "decoy_command", command: sql.trim().slice(0, 200) });
+      const out: Buffer[] = [];
+      for (const raw of splitSql(sql.replace(/^\s*go\s*$/gim, ";").replace(/\b(reconfigure(?:\s+with\s+override)?)\s+(?=exec|select)/gi, "$1;")).slice(0, 40)) {
+        const q = raw.replace(/^(?:\s*set\s+(?:nocount|ansi_\w+|quoted_identifier|textsize|xact_abort|language|dateformat|datefirst|concat_null_yields_null|arithabort|implicit_transactions|transaction\s+isolation\s+level\s+read|lock_timeout|rowcount|numeric_roundabort|cursor_close_on_commit)\s+\S+)+\s*/i, "");
+        const r = q ? await one(q) : done(0x0000, 0xc1), at = r.length - 13;
+        if (out.length) { const p = out[out.length - 1]; p.writeUInt16LE(p.readUInt16LE(p.length - 12) | 1, p.length - 12); }
+        out.push(r);
+        if (r[at] === 0xfd && r.readUInt16LE(at + 1) & 0x0002) break;
+      }
+      return out.length ? Buffer.concat(out) : done(0x0000, 0);
+    };
+    const one = async (q: string): Promise<Buffer> => {
       const sa = user.toLowerCase() === "sa";
       const cfg = /sp_configure\s+N?'([\w ]+)'\s*,\s*(\d)/i.exec(q);
       if (cfg) {
@@ -103,13 +118,14 @@ export function mssqlDecoy(ctx: DeepCtx, mode: Mode): (sock: Socket) => void {
         const lines = (r?.stdout ?? "").replace(/\n$/, "").split("\n");
         return rows(["output"], [...lines.map((l) => [l === "" ? null : l]), [null]]);
       }
-      if (/^use\s+\[?(\w+)\]?$/i.test(q)) { const nd = /^use\s+\[?(\w+)\]?$/i.exec(q)![1]; const old = database; database = nd; return Buffer.concat([envchange(1, nd, old), message(0xab, 5701, 2, 0, `Changed database context to '${nd}'.`), done(0x0000, 0xe2)]); }
+      if (/^use\s+\[?(\w+)\]?$/i.test(q)) { const nd = /^use\s+\[?(\w+)\]?$/i.exec(q)![1]; if (!/^(master|tempdb|model|msdb|prod)$/i.test(nd)) return Buffer.concat([message(0xaa, 911, 1, 16, `Database '${nd}' does not exist. Make sure that the name is entered correctly.`), done(0x0002, 0xe2)]); const old = database; database = nd; return Buffer.concat([envchange(1, nd, old), message(0xab, 5701, 2, 0, `Changed database context to '${nd}'.`), done(0x0000, 0xe2)]); }
       const r = await ctx.call<EngineSql>("sql", client, { query: q, dialect: "mssql", user, database });
       if (!r) return Buffer.concat([message(0xaa, 233, 0, 20, "A transport-level error has occurred."), done(0x0002, 0)]);
       if (r.exploit) b.used(`mssql ${r.exploit}`);
       if (r.error) return Buffer.concat([message(0xaa, Number(r.code ?? 102), 1, 16, r.error), done(0x0002, 0xc1)]);
-      if (r.columns) { if (/^select\b/i.test(q)) b.used("mssql SELECT"); return rows(r.columns, (r.rows ?? []).map((row) => r.columns!.map((c) => (row[c] === null || row[c] === undefined ? null : String(row[c]))))); }
-      return done(0x0010, /^insert/i.test(q) ? 0xc3 : /^update/i.test(q) ? 0xc5 : /^delete/i.test(q) ? 0xc4 : 0xc1, 1);
+      if (r.columns && xpOn && /sys\.configurations/i.test(q) && /xp_cmdshell/i.test(q)) for (const row of r.cells ?? []) r.columns.forEach((c, i) => { if (/value/i.test(c)) row[i] = "1"; });
+      if (r.columns) { if (/^select\b/i.test(q)) b.used("mssql SELECT"); return rows(r.columns, r.cells ?? (r.rows ?? []).map((row) => r.columns!.map((c) => (row[c] === null || row[c] === undefined ? null : String(row[c])))), r.types); }
+      return done(0x0000, 0xc1);
     };
     const onMessage = async (type: number, p: Buffer) => {
       if (type === 0x12) return prelogin();

@@ -3,6 +3,7 @@
 // RoE 3: `normal` gets nothing from here (404, the edge serves the real app); `suspect` only gets
 // breadcrumb configs; `confirmed` gets tarpit, drip, GraphQL and the shell emulator.
 // RoE 5: mode off | observe | deceive; `off` and `observe` serve no deception.
+import { boxOf } from "./container.ts";
 import { createServer, type IncomingMessage, type ServerResponse, type Server } from "node:http";
 import { timingSafeEqual } from "node:crypto";
 import { Hydrator } from "./hydrate.ts";
@@ -13,6 +14,10 @@ import { CONTENT_TYPE, DRIP_FORMATS, drip, type DripFormat } from "./drip.ts";
 import { herring, type HerringKind } from "./redherring.ts";
 import { LlmGate } from "./gate.ts";
 import { PivotDetector } from "./pivot.ts";
+import { runLate, runLocal } from "./shellcmds.ts";
+import { runLine } from "./shellline.ts";
+import { osOf } from "./host.ts";
+import { worldOf } from "./world.ts";
 import { emulate, type LlmClient } from "./emulator.ts";
 import { Mutator, type Persona } from "./mutation.ts";
 import { SessionEngine, type NodeSpec } from "./session.ts";
@@ -25,6 +30,10 @@ import { buildCast, validateCast, type CastEntry } from "./people.ts";
 import { RESET_PATHS, ResetMail } from "./resetmail.ts";
 import { Sandbox } from "./sandbox.ts";
 
+const loginOf = (v: unknown): { ip: string; port: number; at: number } | undefined => {
+  const l = v as { ip?: unknown; port?: unknown; at?: unknown } | null | undefined;
+  return l && typeof l.ip === "string" && /^[0-9a-fA-F.:]{3,45}$/.test(l.ip) && Number.isInteger(l.port) && Number.isFinite(l.at) ? { ip: l.ip, port: l.port as number, at: l.at as number } : undefined;
+};
 export type Mode = "off" | "observe" | "deceive";
 export type EngineConfig = {
   mode: Mode;
@@ -99,7 +108,9 @@ export function validateEngineConfig(c: unknown): string[] {
   return errs.concat(validateCast(x.cast, x.template.domains));
 }
 
-export function createEngine(initial: EngineConfig, deps: { sandbox?: Sandbox; llm?: LlmClient; llmFor?: (nodeId: string) => LlmClient | undefined; onEvent?: (e: EngineEvent) => void } = {}): Engine {
+// Piped input: text, or one character per byte when it is not.
+const textOf = (b: Buffer): string => { const t = b.toString("utf8"); return !t.includes("\0") && Buffer.from(t, "utf8").equals(b) ? t : b.toString("latin1"); };
+export function createEngine(initial: EngineConfig, deps: { now?: () => number; sandbox?: Sandbox; llm?: LlmClient; llmFor?: (nodeId: string) => LlmClient | undefined; onEvent?: (e: EngineEvent) => void } = {}): Engine {
   let cfg = initial;
   const errs = validateEngineConfig(cfg);
   if (errs.length) throw new Error("invalid engine configuration: " + errs.join("; "));
@@ -120,6 +131,7 @@ export function createEngine(initial: EngineConfig, deps: { sandbox?: Sandbox; l
   const emit = (e: { event: string; client: string; fp: string; state: string; path: string; [k: string]: unknown }) =>
     deps.onEvent?.({ ts: new Date().toISOString(), atlas: ATLAS[e.event], ...e });
   const sessions = new SessionEngine({
+    now: deps.now,
     state, mutator, pivots, hydrator: h, template: cfg.template, personas: cfg.personas, secret: cfg.secret, base: cfg.identity,
     maxTokens: cfg.llm.maxTokens, llmFor: deps.llmFor ?? (() => deps.llm), emit, sleep,
     cast, sandbox: deps.sandbox ?? new Sandbox(), mails: (sid) => resets.mails(sid.slice(sid.indexOf("|") + 1)), // session ids are "<node>|<client>"
@@ -170,12 +182,15 @@ export function createEngine(initial: EngineConfig, deps: { sandbox?: Sandbox; l
       const s = (k: string) => String(q[k] ?? "");
       switch (q.op) {
         case "banner": return json(res, 200, sessions.banner(node, ctx));
-        case "shell": return json(res, 200, await sessions.shell(node, ctx, { cmd: s("cmd"), user: s("user") || undefined, cwd: s("cwd") || undefined }));
+        case "shell": return json(res, 200, await sessions.shell(node, ctx, { cmd: s("cmd"), user: s("user") || undefined, cwd: s("cwd") || undefined, session: s("session") || undefined, tty: q.tty === true, stdin: typeof q.stdin === "string" ? textOf(Buffer.from(q.stdin, "base64")) : undefined, login: loginOf(q.login), container: /^[a-z0-9][a-z0-9_.-]{0,62}$/i.test(s("container")) ? s("container") : undefined, box: boxOf(q.box) }));
         case "fs.list": return json(res, 200, await sessions.fsList(node, ctx, { path: s("path"), user: s("user") || undefined }));
         case "fs.read": return json(res, 200, await sessions.fsRead(node, ctx, { path: s("path"), user: s("user") || undefined }));
-        case "fs.write": return json(res, 200, await sessions.fsWrite(node, ctx, { path: s("path"), content: s("content"), user: s("user") || undefined }));
+        case "fs.change": return json(res, 200, await sessions.fsChange(node, ctx, { action: s("action"), path: s("path"), to: s("to") || undefined, user: s("user") || undefined }));
+        case "fs.write": return json(res, 200, await sessions.fsWrite(node, ctx, { path: s("path"), content: s("content"), b64: s("b64") || undefined, user: s("user") || undefined }));
+        case "greet": return json(res, 200, sessions.greet(node, ctx, { user: s("user") }));
+        case "complete": return json(res, 200, sessions.complete(node, ctx, { line: s("line"), user: s("user"), cwd: s("cwd") }));
         case "payload": return json(res, 200, sessions.payload(node, ctx, { name: s("name"), source: s("source"), data: Buffer.from(s("data"), "base64") }));
-        case "kv": return json(res, 200, await sessions.kv(node, ctx, { args: Array.isArray(q.args) ? (q.args as unknown[]).map(String) : [] }));
+        case "kv": return json(res, 200, await sessions.kv(node, ctx, { args: Array.isArray(q.args) ? (q.args as unknown[]).map(String) : [], conn: q.conn && typeof q.conn === "object" ? q.conn : undefined }));
         case "sql": return json(res, 200, await sessions.sql(node, ctx, { query: s("query"), dialect: s("dialect"), user: s("user"), database: s("database") }));
         case "runbook": return json(res, 200, await sessions.runbook(node, ctx, { name: s("name") }));
         case "spend": return json(res, 200, sessions.spend(node.id));
@@ -276,20 +291,28 @@ export function createEngine(initial: EngineConfig, deps: { sandbox?: Sandbox; l
       mutator.seedWorld(client, cfg.identity, persona);
       const m = mutator.observe(client, cmd);
       if (m !== "generic") {
-        const p = mutator.plant(client, m, cfg.identity);
+        const p = mutator.plant(client, m, cfg.identity, (deps.now ?? Date.now)());
         if (p.paths.length) emit({ ...base, event: "honeytoken_issued", motive: m, files: p.paths, tokens: p.tokens });
       }
-      const t0 = Date.now();
-      const r = await emulate(
-        { llm: deps.llm, state, gate, pivots, secret: cfg.secret, domains: cfg.template.domains, decoyIpPrefix: cfg.template.decoyIpPrefix, who: cfg.identity, persona: persona.title, maxTokens: cfg.llm.maxTokens },
-        client, cmd, cstate,
-      );
-      const spent = Date.now() - t0;
-      await sleep(Math.max(0, r.delayMs - spent / cfg.timeScale));
-      for (const ev of r.events) emit({ ...base, event: ev, command: cmd.slice(0, 200) });
-      emit({ ...base, event: "shell", command: cmd.slice(0, 200), source: r.source, route: r.route.reason, pivot: r.pivot ?? null, exit_code: r.out.exit_code });
-      res.writeHead(200, { "content-type": "text/plain; charset=utf-8", "x-exit-code": String(r.out.exit_code) });
-      return res.end(r.out.stdout + r.out.stderr);
+      // The web shell runs as the web server: single requests, no terminal, nothing kept between them but the files.
+      const os = osOf(persona.sshBanner, cfg.identity.kernel), me = { ...cfg.identity, kernel: os.kernel }, vars: Record<string, string> = {};
+      const world = (cwd: string, _tty: boolean, vars: Record<string, string>) => worldOf(state, client, { ...me, cwd }, cfg.secret, (deps.now ?? Date.now)(), { os, cast, domain: cfg.template.domains[0], prefix: cfg.template.decoyIpPrefix, vars });
+      const r = await runLine(cmd, {
+        vars, world, sleep: (ms) => sleep(ms),
+        run: async (one, cwd, _tty, v) => {
+          const t0 = Date.now();
+          const e = await emulate(
+            { llm: deps.llm, state, gate, pivots, secret: cfg.secret, domains: cfg.template.domains, decoyIpPrefix: cfg.template.decoyIpPrefix, who: { ...me, cwd }, persona: persona.title, maxTokens: cfg.llm.maxTokens, local: (c) => runLocal(c, world(cwd, false, v)), late: (c) => runLate(c, world(cwd, false, v)) },
+            client, one, cstate,
+          );
+          await sleep(Math.max(0, e.delayMs - (Date.now() - t0) / cfg.timeScale));
+          for (const ev of e.events) emit({ ...base, event: ev, command: one.slice(0, 200) });
+          emit({ ...base, event: "shell", command: one.slice(0, 200), source: e.source, route: e.route.reason, pivot: e.pivot ?? null, exit_code: e.out.exit_code });
+          return e.out;
+        },
+      }, me.cwd, false);
+      res.writeHead(200, { "content-type": "text/plain; charset=utf-8", "x-exit-code": String(r.exit_code) });
+      return res.end(r.stdout + r.stderr);
     }
 
     return json(res, 404, { error: "not_found" });

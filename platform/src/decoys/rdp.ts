@@ -7,6 +7,7 @@
 //     Desktop Users), the answer that tells an attacker the password works and steers them to SMB, where
 //     the same credentials open the shares. No desktop is ever served.
 // TLS uses a per-node self-signed certificate (CN = host), derived like the SSH host key so it is stable.
+import { facts } from "./facts.ts";
 import type { Socket } from "node:net";
 import { TLSSocket } from "node:tls";
 import { createHash, createHmac, createPrivateKey, createPublicKey } from "node:crypto";
@@ -81,15 +82,20 @@ function derElement(b: Buffer): Buffer | null {
   return b.length >= hdr + len ? b.subarray(0, hdr + len) : null;
 }
 
-export function rdpDecoy(ctx: DeepCtx, mode: Mode, secret: string): (sock: Socket) => void {
+// like: what a real server was seen to answer (edge/stream/profile.ts)
+export type RdpLike = { names?: Identity; flags?: number; refusal?: Buffer; cn?: string };
+export function rdpDecoy(ctx: DeepCtx, mode: Mode, secret: string, like: RdpLike = {}): (sock: Socket) => void {
+  // A node without a configured name answers with the one the engine gives this host.
+  let known = "ts-01.corp.local";
+  if (mode.engage && !ctx.node().hostname) void facts(ctx).then((f) => { known = f.hostname; }).catch(() => undefined);
   return (sock) => {
     const client = normaliseIp(sock.remoteAddress);
     const b = base(ctx, "rdp", client);
     b.touched();
-    const fqdn = ctx.node().hostname ?? "ts-01.corp.local";
+    const fqdn = ctx.node().hostname ?? known;
     const hostShort = (fqdn.split(".")[0] || "TS-01").toUpperCase().slice(0, 15);
     const dnsDomain = fqdn.split(".").slice(1).join(".") || "corp.local";
-    const id: Identity = { netbiosDomain: dnsDomain.split(".")[0].toUpperCase().slice(0, 15), netbiosHost: hostShort, dnsDomain, dnsHost: fqdn };
+    const id: Identity = like.names ?? { netbiosDomain: dnsDomain.split(".")[0].toUpperCase().slice(0, 15), netbiosHost: hostShort, dnsDomain, dnsHost: fqdn };
     let buf = Buffer.alloc(0);
     sock.setTimeout(60_000, () => sock.destroy());
     const onRaw = (d: Buffer) => {
@@ -109,10 +115,10 @@ export function rdpDecoy(ctx: DeepCtx, mode: Mode, secret: string): (sock: Socke
       const requested = negAt > 0 && pdu.length >= negAt + 8 && pdu[negAt + 2] === 8 ? pdu.readUInt32LE(negAt + 4) : 0;
       b.emit({ event: "decoy_listener", rdp_cookie_user: cookie ?? null, requested_protocols: requested });
       const cc = (neg: Buffer) => tpkt(Buffer.concat([Buffer.from([6 + neg.length, 0xd0, 0x00, 0x00, srcRef >> 8, srcRef & 255, 0x00]), neg]));
-      if (!(requested & 0x02)) { sock.end(cc(Buffer.from([0x03, 0x00, 0x08, 0x00, 0x05, 0x00, 0x00, 0x00]))); return; }
-      sock.write(cc(Buffer.from([0x02, 0x1f, 0x08, 0x00, 0x02, 0x00, 0x00, 0x00])));
+      if (!(requested & 0x02)) { sock.end(like.refusal ?? cc(Buffer.from([0x03, 0x00, 0x08, 0x00, 0x05, 0x00, 0x00, 0x00]))); return; }
+      sock.write(cc(Buffer.from([0x02, like.flags ?? 0x1f, 0x08, 0x00, 0x02, 0x00, 0x00, 0x00])));
       if (rest.length) sock.unshift(rest);
-      const { key, cert } = rdpCertificate(secret, ctx.node().id, fqdn);
+      const { key, cert } = rdpCertificate(secret, ctx.node().id, like.cn ?? fqdn);
       const tls = new TLSSocket(sock, { isServer: true, key, cert, minVersion: "TLSv1.2" });
       let tbuf = Buffer.alloc(0), challenge = newChallenge(), raw = false, done = false;
       tls.on("error", () => sock.destroy());

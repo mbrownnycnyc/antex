@@ -41,7 +41,12 @@ export function cheapAnswer(cmd: string, sid: string, st: StateStore, who: Ident
     case "id": return `uid=${who.uid}(${who.user}) gid=${who.uid}(${who.user}) groups=${who.uid}(${who.user})\n`;
     case "pwd": return who.cwd + "\n";
     case "hostname": return who.host + "\n";
-    case "uname": return parts.includes("-a") ? `Linux ${who.host} ${who.kernel} #1 SMP x86_64 GNU/Linux\n` : "Linux\n";
+    case "uname": {
+      const f = parts.slice(1).join("").replace(/-/g, "") || "s";
+      if (f.includes("a")) return `Linux ${who.host} ${who.kernel} #1 SMP x86_64 GNU/Linux\n`;
+      const v: [string, string][] = [["s", "Linux"], ["n", who.host], ["r", who.kernel], ["v", "#1 SMP"], ["m", "x86_64"], ["o", "GNU/Linux"]];
+      return /^[snrvmo]+$/.test(f) ? v.filter(([k]) => f.includes(k)).map(([, x]) => x).join(" ") + "\n" : null;
+    }
     case "ls": {
       const dir = arg ? (arg.startsWith("/") ? arg : `${who.cwd.replace(/\/$/, "")}/${arg}`) : who.cwd;
       if (st.get(sid, "file", dir)) return dir.split("/").pop() + "\n";

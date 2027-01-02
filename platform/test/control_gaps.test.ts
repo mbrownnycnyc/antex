@@ -101,15 +101,15 @@ test("log shipping: ECS lines with bounded labels, planted secrets masked, retri
   const hub = signedHub(), pushes: Push[] = [], lines: string[] = [];
   let status = 503;
   hub.shipper = new LogShipper({ url: "http://loki.test/", engagement: () => "ENG-1", intervalMs: 60_000, log: (s) => lines.push(s), fetch: (async (u: string, i: RequestInit) => { assert.equal(u, "http://loki.test/loki/api/v1/push"); pushes.push(JSON.parse(String(i.body)) as Push); return new Response(null, { status }); }) as typeof fetch });
-  const secret = "postgres://svc:Zk39vbn2MMqpLw81xx@db.example/x";
-  hub.ingest([mkEvent("engine", { event: "honeytoken_issued", client: "203.0.113.5", state: "suspect", tokens: [secret], ts: "2026-12-01T00:00:00.123Z" } as never)]);
+  const secret = "postgres://svc:Zk39vbn2MMqpLw81xx@db.example/x", issued = new Date().toISOString(); // a fixed date would expire
+  hub.ingest([mkEvent("engine", { event: "honeytoken_issued", client: "203.0.113.5", state: "suspect", tokens: [secret], ts: issued } as never)]);
   await hub.shipper.flush(); await hub.shipper.flush();
   assert.equal(lines.length, 1, "one log line per outage");
   status = 204;
   await hub.shipper.flush();
   const s = pushes.at(-1)!.streams.find((x) => x.stream.component === "engine")!;
   assert.deepEqual(s.stream, { service: "antex", engagement: "ENG-1", component: "engine", antex_state: "suspect" });
-  assert.equal(s.values[0][0], "1796083200123000000");
+  assert.equal(s.values[0][0], `${Date.parse(issued)}000000`);
   const ecs = JSON.parse(s.values[0][1]) as Record<string, unknown>;
   assert.equal(ecs["source.ip"], "203.0.113.5");
   assert.ok(!JSON.stringify(pushes).includes("Zk39vbn2MMqpLw81xx"));

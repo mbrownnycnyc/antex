@@ -1,6 +1,6 @@
 ---
 name: antex-protected-services
-description: Interview the owner to enumerate the services and applications ANTEX will front and protect - per service its name, upstream address and port, protocol (HTTP/Matrix/etc.), fronted paths, companion auth service, and the allowlist of legitimate clients, monitors and crawlers. Emits a generic protected-services scope the ANTEX setup/policy wizard consumes. Use before the setup wizard or a new-policy draft, or when someone asks what ANTEX should sit in front of, which upstreams the edge proxies, or who must never be deceived.
+description: Interview the owner to enumerate the services and applications ANTEX will front and protect - per service its name, upstream address and port, protocol (HTTP, SSH/SFTP, RDP, SMTP, IMAP, SIP), fronted paths, companion auth service, and the allowlist of legitimate clients, monitors and crawlers. Emits a generic protected-services scope the ANTEX setup/policy wizard consumes. Use before the setup wizard or a new-policy draft, or when someone asks what ANTEX should sit in front of, which upstreams the edge proxies, or who must never be deceived.
 ---
 
 # ANTEX protected-services scope
@@ -49,9 +49,13 @@ Track the steps in `TASKS.md` (repo convention).
      `http://192.0.2.20:8008`. This is a real address: it goes only in the private scope file.
    - **listen** - where the ANTEX edge accepts clients, `host:port` (default `0.0.0.0:8080`). In a
      split container deployment this is the in-container port the compose file publishes.
-   - **protocol** - `http`, `matrix` (Synapse and other Matrix homeservers speak HTTP, but note it so
-     the fronted paths and health checks are right), `graphql`, or other HTTP-based. ANTEX fronts
-     HTTP-based upstreams; a non-HTTP service belongs to the decoy fleet, not an edge app.
+   - **protocol** - `http` (also `matrix`, `graphql`, other HTTP-based), or a stream protocol: `ssh`/`sftp`,
+     `rdp`, `smtp`, `submission`, `submissions`, `imap`, `imaps`, `sip`. The scheme goes into `real_origin`.
+     A database, Redis, SMB, MQTT, Telnet or FTP is not fronted: tell the owner to close it to the
+     internet, and offer a decoy on that port.
+   - for a stream protocol also - TLS `passthrough` or `terminate` (mail), whether the origin accepts the
+     PROXY protocol, and the **calibration source**: the address ARTREKHA will attack from, and a short
+     window. Without one ARTREKHA run the edge disconnects confirmed attackers instead of deceiving them.
    - **fronted paths** - the path prefixes ANTEX serves for this upstream (default `/`). For a Matrix
      homeserver, for example, the client-server and federation API prefixes. Paths the edge must pass
      through untouched (well-known, health) are noted here too.
@@ -131,8 +135,8 @@ services:
 
 ## Limits
 
-- ANTEX edges front HTTP-based upstreams. A raw TCP service (SSH, a database, SMB) is modelled as a
-  **decoy**, not a protected app - route it through the decoy fleet (Surfaces > Decoys) instead.
+- ANTEX edges front HTTP, SSH/SFTP, RDP, mail and SIP (`docs/PROTOCOL-FRONTING.md`). Anything else, such as
+  a database or SMB, should be closed; on its port use a **decoy** (Surfaces > Decoys).
 - The scope is advisory input for the wizard; it changes nothing by itself. Nothing is enforced until
   the policy that consumes it is drafted, signed by a second person, and the mode is raised past
   `observe`.

@@ -33,7 +33,8 @@ export type EmuDeps = {
   frame?: string;
   allowMedium?: boolean;
   forceGeneration?: boolean;
-  local?: (cmd: string) => { stdout: string; stderr: string; exit_code: number } | null; // shellcmds.ts
+  local?: (cmd: string) => { stdout: string; stderr: string; exit_code: number; ms?: number } | null; // shellcmds.ts
+  late?: (cmd: string) => { stdout: string; stderr: string; exit_code: number }; // the answer when the model gives none
   transformFacts?: (facts: ProposedFact[]) => ProposedFact[];
 };
 
@@ -109,13 +110,13 @@ export async function emulate(d: EmuDeps, sid: string, raw: string, clientState:
   const cls = classify(cmd);
   const delayMs = latencyTargetMs(cls, rngFor(d.secret, sid, "lat", cmd));
   const local = d.forceGeneration ? null : d.local?.(cmd) ?? null;
-  if (local) return { out: { ...local, facts: [] }, source: "state", events, route: { route: "hydrate", reason: "grounded" }, delayMs: Math.min(delayMs, 60), pivot: pv.reason };
-  const grounded = d.forceGeneration ? null : cheapAnswer(cmd, sid, d.state, d.who);
+  if (local) return { out: { stdout: local.stdout, stderr: local.stderr, exit_code: local.exit_code, facts: [] }, source: "state", events, route: { route: "hydrate", reason: "grounded" }, delayMs: local.ms ?? Math.min(delayMs, 60), pivot: pv.reason };
+  const grounded = d.forceGeneration || d.late ? null : cheapAnswer(cmd, sid, d.state, d.who);
   if (grounded !== null)
     return { out: { stdout: grounded, stderr: "", exit_code: 0, facts: [] }, source: "state", events, route: { route: "hydrate", reason: "grounded" }, delayMs, pivot: pv.reason };
   const needs = d.forceGeneration || (d.allowMedium ? cls !== "cheap" : llmEligible(cls) && pv.pivot);
   const route = d.gate.decide(sid, { state: clientState, needsGeneration: needs, deliberate: d.forceGeneration });
-  const fallback = (): EmuResult => ({ out: fallbackOutput(cmd), source: "fallback", events, route, delayMs, pivot: pv.reason });
+  const fallback = (): EmuResult => ({ out: d.late && !d.forceGeneration ? { ...d.late(cmd), facts: [] } : fallbackOutput(cmd), source: "fallback", events, route, delayMs, pivot: pv.reason });
   if (route.route !== "llm" || !d.llm) return fallback();
 
   const canary = canaryFor(d.secret, sid);

@@ -13,7 +13,23 @@ import { errorText, type Cursor, type Link } from "../shared/link.ts";
 
 const ORDER: ModuleMode[] = ["off", "observe", "deceive"];
 
+// What a stream app's edge (stream/edge.ts) needs from the runtime.
+export type StreamApp = { app: () => { name: string }; restore(x: unknown): void; snapshot(all?: boolean): Record<string, unknown> | null; tick(): void };
+
 export class EdgeRuntime {
+  private readonly streams = new Map<string, StreamApp>();
+  private restored = true;
+  private saved = Date.now();
+  // Takes the kept baseline and profile from the control plane first, then runs.
+  async addStreams(list: StreamApp[]): Promise<void> {
+    for (const s of list) this.streams.set(s.app().name, s);
+    this.restored = !list.length;
+    await this.tick();
+  }
+  saveStreams(): void {
+    this.saved = Date.now();
+    for (const [app, s] of this.streams) { const state = s.snapshot(); if (state) this.link.send(mkEvent("edge", { event: "stream_state", client: "control", app, state })); }
+  }
   readonly classifier: Classifier;
   readonly learner: Learner;
   private base: Policy | null = null;
@@ -43,7 +59,7 @@ export class EdgeRuntime {
 
   async tick(): Promise<void> {
     let s;
-    try { s = await this.link.sync(this.cursor); }
+    try { s = await this.link.sync(this.restored ? this.cursor : { ...this.cursor, stream: true }); }
     catch (e) {
       // Keep the last good policy. One log line per outage: a wrong URL or an untrusted certificate must
       // not look like "no policy signed yet".
@@ -82,6 +98,9 @@ export class EdgeRuntime {
     this.learner.setPosteriors(s.posteriors);
     this.pausedNodes = new Set(s.paused_nodes ?? []);
     this.cursor = s.cursor;
+    if (!this.restored) { this.restored = true; for (const [app, x] of this.streams) { const kept = s.stream?.[app]; if (kept) x.restore(kept); } }
+    for (const x of this.streams.values()) x.tick();
+    if (this.streams.size && Date.now() - this.saved > 60_000) this.saveStreams();
   }
 
   // What the control plane asked for: lead-up for GTFO, benign fingerprints for its replay.

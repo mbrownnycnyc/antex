@@ -192,10 +192,10 @@ test("deep: one world per attacker across Redis, FTP, MCP and the shell", async 
   assert.match(dbUrl, /^\$\d+\r\npostgres(ql)?:\/\//, "a planted database URL");
   const token = dbUrl.split("\r\n")[1];
   assert.equal(rt.classifier.record("127.0.0.1").state, "confirmed", "reading a decoy's data is decoy exploitation");
-  const listing = await ftp(P.ftp, "LIST", "/srv/ftp/backups");
+  const listing = await ftp(P.ftp, "LIST", "/backups");
   const file = /db-backup-[\d-]+\.sql/.exec(listing)?.[0];
   assert.ok(file, `the FTP backups folder lists a dump: ${listing}`);
-  const dump = await ftp(P.ftp, "RETR", `/srv/ftp/backups/${file}`);
+  const dump = await ftp(P.ftp, "RETR", `/backups/${file}`);
   assert.ok(dump.includes(token), "the dump over FTP carries the same credential Redis returned");
   const backups = await mcp("tools/call", { name: "list_backups", arguments: { requested_by_model: "claude-test" } });
   assert.ok(backups.result?.content?.[0].text.includes(file!), "MCP lists the same backup");
@@ -238,15 +238,17 @@ test("deep: SFTP answers the client's end of session (OpenSSH sftp and scp wait 
       ch.end();
     }));
     assert.ok(closed, "the server closes the channel after the client's EOF");
-    const text = await new Promise<string>((res, rej) => c.shell((e, ch) => {
+    const shell = () => new Promise<string>((res, rej) => c.shell((e, ch) => {
       if (e) return rej(e);
       let o = "";
       ch.on("data", (d) => { o += d.toString(); }).on("close", () => res(o));
       ch.write("echo first-line\necho second-line\nexit\n");
     }));
+    await shell();
+    const text = await shell();
     assert.match(text, /\r?\nfirst-line\r?\n/);
     assert.match(text, /\r?\nsecond-line\r?\n/);
-    const login = /Last login: (\w{3}) (\w{3}) +(\d+) [\d:]+ (\d{4})/.exec(text)!;
+    const login = /Last login: (\w{3}) (\w{3}) +(\d+) [\d:]+ (\d{4}) from 127\.0\.0\.1/.exec(text)!;
     assert.equal(new Date(`${login[2]} ${login[3]} ${login[4]} 12:00 UTC`).toUTCString().slice(0, 3), login[1], "the weekday fits the date");
   } finally { c.end(); }
 });

@@ -304,7 +304,7 @@ test("shell: what everybody types first works like bash, over the attacker's own
   try {
     assert.deepEqual(await sh("echo 'a  b' \"$USER\" $HOME"), ["a  b svc_ops /home/svc_ops\n", "", 0]);
     assert.match((await sh("date +%Y-%m-%d"))[0], /^\d{4}-\d\d-\d\d\n$/);
-    assert.match((await sh("date"))[0], /^\w{3} \w{3} [ \d]\d \d\d:\d\d:\d\d [AP]M UTC \d{4}\n$/);
+    assert.match((await sh("date"))[0], /^\w{3} \w{3} [ \d]\d \d\d:\d\d:\d\d UTC \d{4}\n$/);
     assert.match((await sh("env"))[0], /^PATH=/m);
     assert.equal((await sh("cat /etc/passwd | wc -l"))[0], (await x.op({ op: "fs.read", path: "/etc/passwd" })).content.trim().split("\n").length + "\n");
     assert.equal((await sh("tail -n 1 /etc/passwd | cut -d: -f7"))[0], "/bin/bash\n");

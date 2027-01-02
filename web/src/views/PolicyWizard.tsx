@@ -15,6 +15,7 @@ const TECH_INFO: Record<string, string> = {
   breadcrumbs: "Plant believable leads in responses", shaping_429: "Rate-limit with a believable Retry-After", shadow: "Serve the shadow application (confirmed only)",
   honeytokens: "Issue trackable fake credentials", narrative: "Staged flags and a report-back path", tarpit: "Slow responses down",
   sponge: "Long, costly answers for LLM agents", red_herrings: "Dead-end leads", responder_llm: "LLM-written responses",
+  connection_shaping: "SSH, RDP, mail, SIP: delay suspects and limit their connections",
 };
 const list = (s: string) => s.split(/[\s,]+/).map((x) => x.trim()).filter(Boolean);
 
@@ -130,6 +131,7 @@ export function PolicyWizard({ base: initialBase }: { base: string | null }) {
             {MODES.map((m) => <button key={m} className={`mode-btn ${a.mode === m ? `active-${m}` : ""}`} aria-pressed={a.mode === m} onClick={() => set({ mode: m })}>{m.toUpperCase()}</button>)}
           </div>
           <div className="sw-block-title">Inline protection (optional)</div>
+          <div className="small muted" style={{ marginBottom: 8 }}>The real origin is a URL. Its scheme is the protocol: <span className="mono">http https ssh sftp rdp smtp submission submissions imap imaps sip</span>, for example <span className="mono">ssh://192.0.2.10:22</span>. Close databases, SMB, Telnet and the like, and use a decoy there. Every app that is not HTTP needs one ARTREKHA run before its simulator is used; the console shows what is missing.</div>
           {!a.protected_apps.length && <div className="small muted" style={{ marginBottom: 8 }}>None: decoy-only deployment.</div>}
           {a.protected_apps.length > 0 && (
             <table className="pw-table">

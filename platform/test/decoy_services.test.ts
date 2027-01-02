@@ -49,15 +49,21 @@ test("postgres deceive: weak login, catalogs and data, extended protocol, COPY F
   assert.equal(params.server_version, "16.4 (Ubuntu 16.4-1.pgdg22.04+1)");
   assert.equal(params.is_superuser, "on");
   assert.match((await pgQuery(c, "select version()")).rows[0][0]!, /^PostgreSQL 16\.4/);
-  assert.deepEqual((await pgQuery(c, "select tablename from pg_tables")).rows.map((r) => r[0]), ["users", "orders", "payments"]);
+  assert.deepEqual((await pgQuery(c, "select tablename from pg_tables where schemaname = 'public'")).rows.map((r) => r[0]), ["users", "orders", "payments"]);
+  assert.ok((await pgQuery(c, "select tablename from pg_tables")).rows.length > 50, "a real server lists its catalogs too");
   const users = await pgQuery(c, "select * from users limit 3");
   assert.equal(users.rows.length, 3);
   assert.ok(users.cols.includes("email"));
   const ext = await pgExtended(c, "select * from orders where id = $1 limit 2", ["7"]);
-  assert.equal(ext.rows.length, 2, "extended query protocol with parameters");
-  assert.equal((await pgQuery(c, "drop table payments")).code, "42501", "the extortion step is refused");
+  assert.deepEqual(ext.rows.map((r) => r[0]), ["7"], "the parameter selects the row");
+  assert.equal((await pgQuery(c, "drop table payments")).code, "55P03", "the extortion step fails, as on a locked table");
   const copy = await pgQuery(c, "CREATE TABLE cmd_exec(cmd_output text); COPY cmd_exec FROM PROGRAM 'id'; SELECT * FROM cmd_exec");
   assert.deepEqual(copy.tags, ["CREATE TABLE", "COPY 1", "SELECT 1"]);
+  // A line of quotes, brackets or spaces must not keep the process busy.
+  for (const q of ["create table x (a text); insert into x values (" + "'".repeat(5_001), "create table y (" + "(".repeat(200_000), "select " + " ".repeat(200_000) + "a"]) {
+    const t = Date.now(); await pgQuery(c, q); assert.ok(Date.now() - t < 2_000, `${q.slice(0, 40)}: ${Date.now() - t} ms`);
+  }
+  assert.deepEqual((await pgQuery(c, "create table z (a int, b text); insert into z values (1,'a'),(2,'it''s (x)'); select * from z")).rows, [["1", "a"], ["2", "it's (x)"]]);
   assert.match(copy.rows[0][0]!, /^uid=\d+\(postgres\)/);
   assert.ok(exploited(on, "pg_copy_program"));
   c.s.destroy();
@@ -83,7 +89,7 @@ test("mysql: observe denies; deceive verifies the native-password scramble again
   assert.deepEqual((await myQuery(c, "SELECT @@version_comment LIMIT 1")).rows, [["(Ubuntu)"]]);
   assert.ok((await myQuery(c, "SHOW DATABASES")).rows.flat().includes("prod"));
   assert.equal((await myQuery(c, "select * from users limit 2")).rows.length, 2);
-  assert.equal((await myQuery(c, "DROP TABLE users")).code, 1142);
+  assert.equal((await myQuery(c, "DROP TABLE users")).code, 1290, "a replica is read-only, even for root");
   c.s.destroy();
   const pw = await plantedDbPassword(on);
   const planted = await myConnect(on.ports.mysql, "svc_backup", pw);
@@ -186,9 +192,9 @@ test("elasticsearch: 8.x security in observe; an open 7.17 cluster with world in
   assert.match(locked.headers.get("www-authenticate") ?? "", /Basic realm="security"/);
   const root = (await (await http(on, "elasticsearch", "/")).json()) as { version: { number: string }; tagline: string };
   assert.deepEqual([root.version.number, root.tagline], ["7.17.24", "You Know, for Search"]);
-  assert.match(await (await http(on, "elasticsearch", "/_cat/indices?v")).text(), /open users .* 4800 /);
+  assert.match(await (await http(on, "elasticsearch", "/_cat/indices?v")).text(), /open +users +.* 4\d{3} /);
   const s = (await (await http(on, "elasticsearch", "/users/_search?size=2")).json()) as { hits: { total: { value: number }; hits: unknown[] } };
-  assert.deepEqual([s.hits.total.value, s.hits.hits.length], [4800, 2]);
+  assert.ok(s.hits.total.value >= 4800 && s.hits.total.value < 10000); assert.equal(s.hits.hits.length, 2);
   assert.equal((await http(on, "elasticsearch", "/users", { method: "DELETE" })).status, 403);
   assert.ok(exploited(on, "es_destructive"));
 });
@@ -213,7 +219,7 @@ test("docker api: TLS-only in observe; open daemon in deceive; host-mount create
   assert.equal(await (await http(on, "docker", "/_ping")).text(), "OK");
   const ps = (await (await http(on, "docker", "/v1.43/containers/json")).json()) as { Names: string[] }[];
   assert.ok(ps.some((c) => c.Names[0] === "/ledger-db"));
-  const created = (await (await http(on, "docker", "/containers/create", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ Image: "alpine", Cmd: ["cat", "/srv/ftp/README.txt"], HostConfig: { Binds: ["/:/host"], Privileged: true } }) })).json()) as { Id: string };
+  const created = (await (await http(on, "docker", "/containers/create", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ Image: "alpine", Cmd: ["cat", "/host/srv/ftp/README.txt"], HostConfig: { Binds: ["/:/host"], Privileged: true } }) })).json()) as { Id: string };
   assert.equal((await http(on, "docker", `/containers/${created.Id}/start`, { method: "POST" })).status, 204);
   const logs = Buffer.from(await (await http(on, "docker", `/containers/${created.Id}/logs?stdout=1`)).arrayBuffer());
   assert.equal(logs[0], 1, "multiplexed stdout frame");

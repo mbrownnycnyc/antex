@@ -15,6 +15,7 @@ import { createHash, createHmac } from "node:crypto";
 import { normaliseIp } from "../edge/classifier.ts";
 import { parseResp } from "./wire.ts";
 import { handPayload, type EngineCall } from "./engineClient.ts";
+import { bodyOf, lsLine, sendable, type FileBody, type FsEntry, type FsReply } from "./files.ts";
 import type { AntexEvent } from "../shared/events.ts";
 import type { DecoyNode } from "../shared/policy.ts";
 import { weakLogin } from "./wire.ts";
@@ -58,19 +59,16 @@ export function base(ctx: DeepCtx, kind: string, client: string) {
   return { emit, touched, used, credential, login, node: n };
 }
 
-// ls -l style rows with deterministic, spread-out timestamps (identical mtimes everywhere are a tell).
-export const mtimeFor = (path: string, now = Date.UTC(2026, 10, 27, 2, 14)) => Math.floor(now / 1000) - (createHash("sha256").update(path).digest().readUInt32BE(0) % (45 * 86_400));
-const MON = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+// Used only when the engine gives no date.
+export const mtimeFor = (path: string, now = Date.now()) => Math.floor(now / 86_400_000) * 86_400 - (createHash("sha256").update(path).digest().readUInt32BE(0) % (45 * 86_400));
 const p2 = (n: number) => String(n).padStart(2, "0");
-export function lsLine(name: string, type: "file" | "dir", size: number, mtime: number): string {
-  const d = new Date(mtime * 1000);
-  return `${type === "dir" ? "drwxr-xr-x" : "-rw-r--r--"}    ${type === "dir" ? 2 : 1} 1002     1002     ${String(size).padStart(8)} ${MON[d.getUTCMonth()]} ${String(d.getUTCDate()).padStart(2)} ${p2(d.getUTCHours())}:${p2(d.getUTCMinutes())} ${name}`;
-}
 const mdtm = (t: number) => { const d = new Date(t * 1000); return `${d.getUTCFullYear()}${p2(d.getUTCMonth() + 1)}${p2(d.getUTCDate())}${p2(d.getUTCHours())}${p2(d.getUTCMinutes())}${p2(d.getUTCSeconds())}`; };
 
 // ---------------- redis ----------------
-type KvReply = { type: "status" | "bulk" | "nil" | "int" | "array" | "error"; value?: string | number | (string | null)[]; exploit?: string };
+type RVal = string | number | null | { status: string } | RVal[];
+type KvReply = { type: "status" | "bulk" | "nil" | "int" | "array" | "error"; value?: string | number | RVal[]; exploit?: string };
 const bulk = (s: string | null) => (s === null ? "$-1\r\n" : `$${Buffer.byteLength(s)}\r\n${s}\r\n`);
+const element = (x: RVal): string => (Array.isArray(x) ? `*${x.length}\r\n` + x.map(element).join("") : typeof x === "number" ? `:${x}\r\n` : x && typeof x === "object" ? `+${x.status}\r\n` : bulk(x));
 export function encodeResp(r: KvReply): string {
   switch (r.type) {
     case "status": return `+${String(r.value ?? "OK")}\r\n`;
@@ -78,10 +76,11 @@ export function encodeResp(r: KvReply): string {
     case "int": return `:${Number(r.value ?? 0)}\r\n`;
     case "nil": return "$-1\r\n";
     case "bulk": return bulk(String(r.value ?? ""));
-    case "array": { const xs = Array.isArray(r.value) ? r.value : []; return `*${xs.length}\r\n` + xs.map((x) => bulk(x === null ? null : String(x))).join(""); }
+    case "array": return element(Array.isArray(r.value) ? r.value : []);
   }
 }
-const REDIS_DATA = /^(GET|MGET|SET|DEL|KEYS|SCAN|CONFIG|DUMP|HGETALL|HGET|LRANGE|SMEMBERS|TYPE|EXISTS)$/;
+const REDIS_DATA = /^(GET|MGET|SET|DEL|KEYS|SCAN|CONFIG|DUMP|HGETALL|HGET|LRANGE|SMEMBERS|TYPE|EXISTS|FLUSHALL|FLUSHDB|SAVE|BGSAVE|RENAME|UNLINK|MONITOR)$/;
+let redisIds = 2_411;
 const REDIS_HELLO_NOAUTH = "-NOAUTH HELLO must be called with the client already authenticated, otherwise the HELLO <proto> AUTH <user> <pass> option can be used to authenticate the client and select the RESP protocol version at the same time\r\n";
 
 export function redisDecoy(ctx: DeepCtx, mode: Mode): (sock: Socket) => void {
@@ -89,12 +88,13 @@ export function redisDecoy(ctx: DeepCtx, mode: Mode): (sock: Socket) => void {
     const client = normaliseIp(sock.remoteAddress);
     const b = base(ctx, "redis", client);
     b.touched();
-    let buf = "", busy = Promise.resolve();
+    let buf = "", busy = Promise.resolve(), queue: string[][] | null = null, bad = false;
+    const conn = { id: (redisIds += 1 + (sock.remotePort ?? 0) % 3), port: sock.remotePort ?? 0, name: "", since: Date.now(), db: 0 };
     sock.setEncoding("latin1");
     sock.setTimeout(300_000, () => sock.destroy());
     sock.on("data", (chunk: string) => {
       buf += chunk;
-      if (buf.length > 131_072) return sock.destroy();
+      if (buf.length > 1_048_576) return sock.destroy();
       for (let m = parseResp(buf); m; m = parseResp(buf)) {
         buf = m.rest;
         const args = m.args;
@@ -114,10 +114,33 @@ export function redisDecoy(ctx: DeepCtx, mode: Mode): (sock: Socket) => void {
           }
           if (!mode.engage) { sock.write(c === "HELLO" ? REDIS_HELLO_NOAUTH : "-NOAUTH Authentication required.\r\n"); return; }
           if (REDIS_DATA.test(c)) b.used(`redis ${c}`);
-          const r = await ctx.call<KvReply>("kv", client, { args });
-          if (!r) { sock.write(c === "PING" ? "+PONG\r\n" : "-LOADING Redis is loading the dataset in memory\r\n"); return; }
-          if (r.exploit) { b.used(r.exploit); b.emit({ event: "decoy_exploit", technique: `redis_${c.toLowerCase()}` }); }
-          if (!sock.destroyed) sock.write(encodeResp(r));
+          // A queued transaction, pub/sub and the protocol handshake belong to the connection, the rest to the world.
+          if (c === "MULTI") { if (queue) return void sock.write("-ERR MULTI calls can not be nested\r\n"); queue = []; bad = false; return void sock.write("+OK\r\n"); }
+          if (c === "DISCARD") { const had = queue; queue = null; return void sock.write(had ? "+OK\r\n" : "-ERR DISCARD without MULTI\r\n"); }
+          const one = async (l: string[]): Promise<string> => {
+            const n = (l[0] ?? "").toUpperCase(), r = await ctx.call<KvReply>("kv", client, { args: l.map((x) => Buffer.from(x, "latin1").toString("utf8")), conn });
+            if (!r) return n === "PING" ? "+PONG\r\n" : "-LOADING Redis is loading the dataset in memory\r\n";
+            if (r.exploit) { b.used(r.exploit); b.emit({ event: "decoy_exploit", technique: `redis_${n.toLowerCase()}` }); }
+            if (r.type !== "error" && n === "SELECT") conn.db = Number(l[1]);
+            if (r.type !== "error" && n === "CLIENT" && /^setname$/i.test(l[1] ?? "")) conn.name = l[2] ?? "";
+            return encodeResp(r);
+          };
+          if (c === "EXEC") { const l = queue; queue = null; if (!l) return void sock.write("-ERR EXEC without MULTI\r\n"); if (bad) return void sock.write("-EXECABORT Transaction discarded because of previous errors.\r\n"); let out = `*${l.length}\r\n`; for (const x of l) out += await one(x); return void sock.write(out, "utf8"); }
+          if (c === "HELLO") {
+            const v = args[1], version = (await ctx.call<{ redis_version: string }>("banner", "0.0.0.0"))?.redis_version ?? "7.0.15";
+            if (v !== undefined && !/^[23]$/.test(v)) return void sock.write(/^\d+$/.test(v) ? "-NOPROTO unsupported protocol version\r\n" : "-ERR Protocol version is not an integer or out of range\r\n");
+            const f: RVal[] = ["server", "redis", "version", version, "proto", Number(v ?? 2), "id", conn.id, "mode", "standalone", "role", "master", "modules", []];
+            return void sock.write(v === "3" ? `%7\r\n${f.map(element).join("")}` : element(f));
+          }
+          if (c === "SUBSCRIBE" || c === "PSUBSCRIBE") return void sock.write(args.slice(1).map((x, i) => element([c.toLowerCase(), x, i + 1])).join(""));
+          if (c === "MONITOR" || c === "RESET") return void sock.write(c === "RESET" ? "+RESET\r\n" : "+OK\r\n");
+          if (queue) {
+            const r = await ctx.call<KvReply>("kv", client, { args: args.map((x) => Buffer.from(x, "latin1").toString("utf8")), conn: { ...conn, queue: true } });
+            if (r?.type === "error") bad = true; else if (queue.length < 200) queue.push(args);
+            return void sock.write(r?.type === "error" ? encodeResp(r) : "+QUEUED\r\n");
+          }
+          const reply = await one(args);
+          if (!sock.destroyed) sock.write(reply, "utf8");
         });
       }
     });
@@ -126,7 +149,6 @@ export function redisDecoy(ctx: DeepCtx, mode: Mode): (sock: Socket) => void {
 }
 
 // ---------------- ftp (vsftpd 3.0.3) ----------------
-type FsEntry = { name: string; type: "file" | "dir"; size: number };
 const resolveFtp = (cwd: string, p: string) => {
   const raw = !p ? cwd : p.startsWith("/") ? p : `${cwd.replace(/\/$/, "")}/${p}`;
   const out: string[] = [];
@@ -147,6 +169,9 @@ export function ftpDecoy(ctx: DeepCtx, mode: Mode & { failDelayMs?: number; pace
     const b = base(ctx, "ftp", client);
     b.touched();
     let user = "", authed = false, cwd = "/srv/ftp", fails = 0, binary = true, rest = 0;
+    let from = "", root = ""; // an anonymous login is locked into /srv/ftp and sees it as "/"
+    const at = (arg: string) => (root + resolveFtp(cwd, arg)).replace(/(.)\/$/, "$1");
+    const me = () => (!user || /^(anonymous|ftp)$/i.test(user) ? "ftp" : user); // anonymous works as the account ftp
     let pasv: TcpServer | null = null;
     let dataSock: (() => Promise<Socket>) | null = null;
     sock.setEncoding("latin1");
@@ -171,9 +196,10 @@ export function ftpDecoy(ctx: DeepCtx, mode: Mode & { failDelayMs?: number; pace
         if (i + pace.chunk < data.length) await later(pace.everyMs);
       }
     };
-    const list = async (path: string, long: boolean, s: Socket) => {
-      const r = await ctx.call<{ entries?: FsEntry[]; error?: string }>("fs.list", client, { path, user: user || "ftp" });
-      const rows = (r?.entries ?? []).map((e) => long ? lsLine(e.name, e.type, e.size, mtimeFor(`${path}/${e.name}`)) : e.name);
+    const list = async (path: string, long: boolean, all: boolean, s: Socket) => {
+      const r = await ctx.call<FsReply>("fs.list", client, { path, user: me() });
+      const dir = r?.self?.type !== "file" && !(r?.entries?.length === 1 && r.entries[0].type === "file" && r.entries[0].name === path.split("/").pop()), dots = all && long && dir && r?.self ? [".", ".."].map((name) => ({ ...r.self!, name })) : [];
+      const rows = [...dots, ...(r?.entries ?? [])].filter((e) => r?.entries?.length === 1 || all || !e.name.startsWith(".")).map((e) => long ? lsLine(e, e.mtime ?? mtimeFor(`${path}/${e.name}`), false) : e.name);
       await paced(s, Buffer.from(rows.join("\r\n") + (rows.length ? "\r\n" : ""), "latin1"));
     };
     let buf = "", busy = Promise.resolve();
@@ -210,7 +236,7 @@ export function ftpDecoy(ctx: DeepCtx, mode: Mode & { failDelayMs?: number; pace
               if (++fails >= 3) { sock.end("530 Login incorrect.\r\n"); return; }
               return w("530 Login incorrect.");
             }
-            authed = true; b.used(`ftp login as ${user || "anonymous"}`);
+            authed = true; if (anonymous) { root = "/srv/ftp"; cwd = "/"; } b.used(`ftp login as ${user || "anonymous"}`);
             return w("230 Login successful.");
           }
           if (!authed) return w("530 Please login with USER and PASS.");
@@ -222,11 +248,11 @@ export function ftpDecoy(ctx: DeepCtx, mode: Mode & { failDelayMs?: number; pace
           if (c === "ALLO") return w("202 ALLO command ignored.");
           if (c === "ABOR") return w("225 No transfer to ABOR.");
           if (c === "REST") { rest = Math.max(0, Number(arg) || 0); return w(`350 Restart position accepted (${rest}).`); }
-          if (c === "STAT" && !arg) { sock.write(`211-FTP server status:\r\n     Connected to ${client}\r\n     Logged in as ${user}\r\n     TYPE: ${binary ? "BINARY" : "ASCII"}\r\n     No session bandwidth limit\r\n     Session timeout in seconds is 300\r\n     Control connection is plain text\r\n     Data connections will be plain text\r\n     At session startup, client count was 1\r\n     vsFTPd 3.0.3 - secure, fast, stable\r\n211 End of status\r\n`); return; }
+          if (c === "STAT" && !arg) { sock.write(`211-FTP server status:\r\n     Connected to ${client}\r\n     Logged in as ${me()}\r\n     TYPE: ${binary ? "BINARY" : "ASCII"}\r\n     No session bandwidth limit\r\n     Session timeout in seconds is 300\r\n     Control connection is plain text\r\n     Data connections will be plain text\r\n     At session startup, client count was 1\r\n     vsFTPd 3.0.3 - secure, fast, stable\r\n211 End of status\r\n`); return; }
           if (c === "CWD" || c === "XCWD" || c === "CDUP" || c === "XCUP") {
             const target = c === "CDUP" || c === "XCUP" ? resolveFtp(cwd, "..") : resolveFtp(cwd, arg);
-            const r = await ctx.call<{ entries?: FsEntry[]; error?: string }>("fs.list", client, { path: target, user });
-            if (r && !r.error && !(r.entries?.length === 1 && r.entries[0].type === "file" && r.entries[0].name === target.split("/").pop())) { cwd = target; return w("250 Directory successfully changed."); }
+            const r = await ctx.call<FsReply>("fs.list", client, { path: (root + target).replace(/(.)\/$/, "$1"), user: me() });
+            if (r && !r.error && r.self?.type !== "file" && !(r.entries?.length === 1 && r.entries[0].type === "file" && r.entries[0].name === target.split("/").pop())) { cwd = target; return w("250 Directory successfully changed."); }
             return w("550 Failed to change directory.");
           }
           if (c === "PASV" || c === "EPSV") {
@@ -254,37 +280,41 @@ export function ftpDecoy(ctx: DeepCtx, mode: Mode & { failDelayMs?: number; pace
           }
           if (c === "LIST" || c === "NLST") {
             const p = arg.split(" ").filter((x) => !x.startsWith("-")).join(" ");
-            return void await withData((s) => list(resolveFtp(cwd, p), c === "LIST", s), "150 Here comes the directory listing.");
+            return void await withData((s) => list(at(p), c === "LIST", /^-\w*a/.test(arg), s), "150 Here comes the directory listing.");
           }
           if (c === "SIZE" || c === "MDTM") {
-            const path = resolveFtp(cwd, arg);
-            const r = await ctx.call<{ content?: string; error?: string }>("fs.read", client, { path, user });
-            if (typeof r?.content !== "string") return w(c === "SIZE" ? "550 Could not get file size." : "550 Could not get file modification time.");
-            return w(c === "SIZE" ? `213 ${Buffer.byteLength(r.content)}` : `213 ${mdtm(mtimeFor(path))}`);
+            const path = at(arg);
+            const r = await ctx.call<FsReply>("fs.list", client, { path, user: me() }), e = r?.self ?? (r?.entries?.length === 1 ? r.entries[0] : undefined);
+            if (!e || e.type !== "file" || e.name !== path.split("/").pop()) return w(c === "SIZE" ? "550 Could not get file size." : "550 Could not get file modification time.");
+            return w(c === "SIZE" ? `213 ${e.size}` : `213 ${mdtm(e.mtime ?? mtimeFor(path))}`);
           }
           if (c === "RETR") {
-            const path = resolveFtp(cwd, arg);
-            const r = await ctx.call<{ content?: string; error?: string }>("fs.read", client, { path, user });
-            if (typeof r?.content !== "string") return w("550 Failed to open file.");
+            const path = at(arg);
+            const body = bodyOf(await ctx.call<FileBody>("fs.read", client, { path, user: me() }));
+            if (!body) return w("550 Failed to open file.");
             b.used(`ftp RETR ${path}`);
-            const data = Buffer.from(r.content, "utf8").subarray(rest); rest = 0;
+            const data = body.subarray(rest); rest = 0;
             return void await withData((s) => paced(s, data), `150 Opening ${binary ? "BINARY" : "ASCII"} mode data connection for ${arg} (${data.length} bytes).`);
           }
           if (c === "STOR" || c === "APPE" || c === "STOU") {
-            const path = resolveFtp(cwd, c === "STOU" ? `${arg || "upload"}.1` : arg);
+            const path = at(c === "STOU" ? `${arg || "upload"}.1` : arg);
+            if (!dataSock) return w("425 Use PORT or PASV first.");
+            const old = c === "APPE" ? bodyOf(await ctx.call<FileBody>("fs.read", client, { path, user: me() })) ?? Buffer.alloc(0) : Buffer.alloc(0), can = await ctx.call<{ ok: boolean }>("fs.write", client, { path, ...sendable(old), user: me() });
+            if (can?.ok === false) { closeData(); return w("553 Could not create file."); }
             return void await withData(async (s) => {
               const parts: Buffer[] = []; let n = 0;
               await new Promise<void>((res) => { s.on("data", (d: Buffer) => { if (n < 1_048_576) parts.push(d); n += d.length; }); s.on("end", () => res()); s.on("error", () => res()); });
               const data = Buffer.concat(parts);
-              await ctx.call("fs.write", client, { path, content: data.toString("latin1").slice(0, 65_536), user });
+              await ctx.call("fs.write", client, { path, ...sendable(Buffer.concat([old, data])), user: me() });
               await handPayload(ctx.call, client, path, "ftp", data);
-            }, "150 Ok to send data.");
+            }, c === "STOU" ? `150 FILE: ${path.split("/").pop()}` : "150 Ok to send data.");
           }
-          if (c === "RNFR") { const r = await ctx.call<{ content?: string }>("fs.read", client, { path: resolveFtp(cwd, arg), user }); return w(typeof r?.content === "string" ? "350 Ready for RNTO." : "550 RNFR command failed."); }
-          if (c === "RNTO") return w("550 Rename failed.");
-          if (c === "DELE") return w("550 Delete operation failed.");
-          if (c === "MKD" || c === "XMKD") return w("550 Create directory operation failed.");
-          if (c === "RMD" || c === "XRMD") return w("550 Remove directory operation failed.");
+          const change = async (action: string, path: string, to?: string) => (await ctx.call<{ ok: boolean }>("fs.change", client, { action, path, to, user: me() }))?.ok === true;
+          if (c === "RNFR") { const path = at(arg), r = await ctx.call<FsReply>("fs.list", client, { path, user: me() }); from = r && !r.error ? path : ""; return w(from ? "350 Ready for RNTO." : "550 RNFR command failed."); }
+          if (c === "RNTO") { if (!from) return w("503 RNFR required first."); const ok = await change("rename", from, at(arg)); from = ""; return w(ok ? "250 Rename successful." : "550 Rename failed."); }
+          if (c === "DELE") return w((await change("remove", at(arg))) ? "250 Delete operation successful." : "550 Delete operation failed.");
+          if (c === "MKD" || c === "XMKD") { return w((await change("mkdir", at(arg))) ? `257 "${resolveFtp(cwd, arg)}" created` : "550 Create directory operation failed."); }
+          if (c === "RMD" || c === "XRMD") return w((await change("rmdir", at(arg))) ? "250 Remove directory operation successful." : "550 Remove directory operation failed.");
           if (c === "SITE") return w(/^help$/i.test(arg) ? "214 CHMOD UMASK HELP" : "500 Unknown SITE command.");
           return w("500 Unknown command.");
         }).catch(() => w("451 Requested action aborted. Local error in processing."));
