@@ -10,6 +10,7 @@
 //   Langflow       observe: patched (validate/code needs auth) engage: 1.2.0, CVE-2025-3248 validate/code -> shell
 // Destructive actions (index/bucket deletion, container wipes) are refused the way locked-down production
 // systems refuse them, which keeps extortion agents busy without ever reporting a fake success.
+import { VisitorRe } from "../../../engine/src/visitorre.ts";
 import { createServer as createHttp, type IncomingMessage, type Server as HttpServer, type ServerResponse } from "node:http";
 import { createHash, createHmac, randomBytes } from "node:crypto";
 import { normaliseIp } from "../edge/classifier.ts";
@@ -182,7 +183,7 @@ export function elasticDecoy(ctx: DeepCtx, mode: Mode): HttpServer {
     return out(400, { error: `no handler found for uri [${url.pathname}${url.search}] and method [${req.method}]` });
   });
 }
-const match = (p: string | undefined, all: string[]) => { if (!p || p === "_all") return all; const l = p.split(",").map((x) => new RegExp("^" + x.replace(/[.+^${}()|[\]\\?]/g, "\\$&").replace(/\*/g, ".*") + "$")); return all.filter((t) => l.some((r) => r.test(t))); };
+const match = (p: string | undefined, all: string[]) => { if (!p || p === "_all") return all; const l = p.split(",").map((x) => new VisitorRe("^" + x.slice(0, 200).replace(/[.+^${}()|[\]\\?]/g, "\\$&").replace(/\*/g, ".*") + "$")); return all.filter((t) => l.some((r) => r.test(t))); };
 
 // ---------------- S3 (MinIO) ----------------
 const BUCKETS: Record<string, string> = { backups: "/srv/ftp/backups", "db-exports": "/var/backups/db", runbooks: "/opt/runbooks", "ledger-uploads": "/srv/ftp" };

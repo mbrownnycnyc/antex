@@ -3,6 +3,7 @@
 // answered by sqlselect.ts. Writes never report a success that did not happen (RoE): this server is a busy
 // replica, so a write ends in the error a locked or read-only server gives. Server-side command execution
 // (COPY ... FROM PROGRAM, xp_cmdshell) goes back to the caller as an exploit, for the shell emulator.
+import { VisitorRe } from "./visitorre.ts";
 import { createHash, randomUUID } from "node:crypto";
 import type { FieldSpec, TableSpec } from "./schema.ts";
 import type { Os } from "./host.ts";
@@ -262,7 +263,7 @@ async function statement(w: SqlWorld, d: Dialect, raw: string, scope: Scope, spe
     if (/^set\s+(global|persist)\b|^set @@global/.test(lc) && !isPriv(w, d)) return { error: "Access denied; you need (at least one of) the SUPER or SYSTEM_VARIABLES_ADMIN privilege(s) for this operation", code: "1227" };
     if (/^set\s+(global|persist)\b.*read_only|^set @@global.*read_only/.test(lc)) return { error: "Lock wait timeout exceeded; try restarting transaction", code: "1205", ms: 9_000, exploit: "sql_read_only_off" };
     if (/^(set|begin|start|commit|rollback|flush|lock|unlock|savepoint|release|do|kill|prepare|deallocate)\b/.test(lc)) return { tag: verb };
-    const like = (/\blike '([^']*)'$/i.exec(flat)?.[1]), keep = (x: string) => !like || new RegExp("^" + like.replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace(/%/g, ".*").replace(/_/g, ".") + "$", "i").test(x), fromDb = /\b(?:from|in) `?(\w+)`?(?= like| where|$)/.exec(lc)?.[1];
+    const like = (/\blike '([^']*)'$/i.exec(flat)?.[1]), keep = (x: string) => !like || new VisitorRe("^" + like.slice(0, 200).replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace(/%/g, ".*").replace(/_/g, ".") + "$", "i").test(x), fromDb = /\b(?:from|in) `?(\w+)`?(?= like| where|$)/.exec(lc)?.[1];
     if (/^show (databases|schemas)/.test(lc)) return give(["Database"], DATABASES.mysql.filter(keep).map((x) => [x]));
     if (/^show (full )?tables/.test(lc)) { const at = fromDb ?? w.database; if (!at) return { error: "No database selected", code: "1046" }; const g = (await runSelect(parseSelect(`select table_name, table_type from information_schema.tables where table_schema = ${lit(at)}`, scope), scope)).cells.filter((r) => keep(String(r[0]))), full = lc.startsWith("show full"); return give([`Tables_in_${at}`, ...(full ? ["Table_type"] : [])], g.map((r) => (full ? r : [r[0]])).sort((a, b) => (String(a[0]) < String(b[0]) ? -1 : 1))); }
     const col = /^(?:describe|desc|explain|show (?:full )?(?:columns|fields) (?:from|in)) `?(?:\w+`?\.`?)?(\w+)`?/.exec(lc);

@@ -2,6 +2,7 @@
 // every other way to ask the same question (ls / stat / find / FTP; ss / ps / /proc/net/tcp), and a command that is
 // installed (host.ts) must never be "not found". Nothing leaves the host: network clients fail honestly, because an
 // agent that fetches its own URL checks whether the request arrived.
+import { bounded, VisitorRe } from "./visitorre.ts";
 import { EL_UNITS, rpm, yum } from "./centos.ts";
 import { createHash } from "node:crypto";
 import { gunzipSync, gzipSync } from "node:zlib";
@@ -106,7 +107,7 @@ export function walk(w: World, top: string, visit: (p: string, m: Meta, depth: n
   go(top, 0);
   return denied;
 }
-const globRe = (g: string, i = false) => new RegExp("^" + g.slice(0, 200).replace(/[.+^${}()|\\]/g, "\\$&").replace(/\*+/g, ".*").replace(/\?/g, ".") + "$", i ? "i" : "");
+const globRe = (g: string, i = false) => new VisitorRe("^" + g.slice(0, 200).replace(/[.+^${}()|\\]/g, "\\$&").replace(/\*+/g, ".*").replace(/\?/g, ".") + "$", i ? "i" : "");
 
 export function find(args: string[], w: World): ShellOut | null {
   const roots: string[] = [];
@@ -151,21 +152,20 @@ export function find(args: string[], w: World): ShellOut | null {
 }
 
 function grepR(args: string[], w: World): ShellOut | null {
-  const glob = (g: string) => new RegExp(`^${g.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".")}$`), opt = (n: string) => args.flatMap((a) => (a.startsWith(`--${n}=`) ? [glob(a.slice(n.length + 3))] : []));
+  const glob = (g: string) => new VisitorRe(`^${g.slice(0, 200).replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".")}$`), opt = (n: string) => args.flatMap((a) => (a.startsWith(`--${n}=`) ? [glob(a.slice(n.length + 3))] : []));
   const only = opt("include"), skip = opt("exclude"), skipDir = opt("exclude-dir");
   const fl = args.filter((a) => /^-\w+$/.test(a)).join("") + (args.includes("--ignore-case") ? "i" : "") + (args.includes("--files-with-matches") ? "l" : ""), rest = args.filter((a) => !a.startsWith("-"));
   if (rest.length < 1 || rest[0].length > 120) return null;
   let re: RegExp;
   const src = rest[0].replace(/\\\|/g, "|");
-  if (/\)[*+?{]/.test(src) || (src.match(/[*+]|\{\d*,/g) ?? []).length > 2) return ok("", 1); // no patterns that could keep the engine busy
-  try { re = new RegExp(src, fl.includes("i") ? "i" : ""); } catch { return ok("", 2); }
-  const stop = Date.now() + 250;
+  try { re = new VisitorRe(src, fl.includes("i") ? "i" : ""); } catch { return ok("", 2); }
+  let room = 16_777_216; // characters to search: a limit in time would answer nothing on a busy machine
   let out = "", stderr = "";
   for (const r of rest.length > 1 ? rest.slice(1) : ["."]) {
     const at = absPath(r, w.who.cwd);
     if (!w.meta(at)) { stderr += `grep: ${r}: No such file or directory\n`; continue; }
     walk(w, at, (p, m) => {
-      if (m.type !== "file" || p.startsWith("/proc") || p.startsWith("/usr/bin") || p.startsWith("/usr/sbin") || Date.now() > stop || out.length > 200_000) return;
+      if (m.type !== "file" || p.startsWith("/proc") || p.startsWith("/usr/bin") || p.startsWith("/usr/sbin") || room < 0 || out.length > 200_000) return;
       const leaf = p.split("/").pop()!;
       if ((only.length && !only.some((x) => x.test(leaf))) || skip.some((x) => x.test(leaf)) || (skipDir.length && p.slice(at.length).split("/").slice(0, -1).some((d) => skipDir.some((x) => x.test(d))))) return;
       const name = (r === "/" ? "/" : r.replace(/\/$/, "")) + p.slice(at === "/" ? 1 : at.length);
@@ -173,7 +173,8 @@ function grepR(args: string[], w: World): ShellOut | null {
       if (m.size > 262_144) return;
       const t = w.read(p) ?? "";
       if (t.includes("\0")) return;
-      const hits = t.split("\n").map((l, n) => [l, n] as const).filter(([l]) => l && re.test(l.slice(0, 1_000)) !== fl.includes("v"));
+      room -= t.length;
+      const hits = bounded(() => t.split("\n").map((l, n) => [l, n] as const).filter(([l]) => l && re.test(l.slice(0, 1_000)) !== fl.includes("v")), []);
       if (!hits.length) return;
       out += fl.includes("l") ? name + "\n" : fl.includes("c") ? `${name}:${hits.length}\n` : hits.map(([l, n]) => `${fl.includes("h") ? "" : name + ":"}${fl.includes("n") ? `${n + 1}:` : ""}${l}\n`).join("");
     });
@@ -517,7 +518,7 @@ export function hostCmd(tool: string, args: string[], w: World): ShellOut | null
       const a = args.slice(0, -1), i = a.findIndex((x) => x === "==" || x === "=" || x === "!=" || x === "=~");
       if (i !== 1) return ok("", testExpr(a, w) ? 0 : 1);
       let re: RegExp | null = null;
-      try { re = a[1] === "=~" ? (/\)[*+?{]/.test(a[2] ?? "") ? null : new RegExp((a[2] ?? "").slice(0, 200))) : globRe(a[2] ?? ""); } catch { return ok("", 2); }
+      try { re = a[1] === "=~" ? new VisitorRe((a[2] ?? "").slice(0, 200)) : globRe(a[2] ?? ""); } catch { return ok("", 2); }
       return ok("", (re?.test(a[0].slice(0, 2_000)) ?? false) !== (a[1] === "!=") ? 0 : 1);
     }
     case "test": case "[": { const a = tool === "[" ? args.slice(0, -1) : args; return ok("", testExpr(a, w) ? 0 : 1); }
