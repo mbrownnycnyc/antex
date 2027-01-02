@@ -344,3 +344,20 @@ test("an arbitrary Host is proxied to the one origin, and decoys are never serve
     h.close();
   } catch (e) { h.close(); throw e; }
 });
+
+test("Fingerprint derives a stable ETag from the body but keeps per-request ids fresh", () => {
+  // Counter to ARTEX traffic/mirrored_validators.go: an ETag is a content validator, so identical
+  // bodies must carry an identical ETag (a real cache); only the per-request ids may vary.
+  const fp = new Fingerprint();
+  for (let i = 0; i < 6; i++) fp.observe({ server: "nginx/1.24.0 (Ubuntu)", etag: `"${i.toString(16).padStart(8, "0")}"`, "x-request-id": i.toString(16).padStart(16, "0"), "content-type": "text/html" });
+  assert.ok(fp.recurring().includes("etag"), "etag recurred in the baseline");
+  const bodyA = "<html><body>" + "a".repeat(80) + "</body></html>";
+  const bodyB = "<html><body>" + "b".repeat(80) + "</body></html>";
+  const a1 = fp.stamp({ "content-type": "text/html" }, Math.random, bodyA);
+  const a2 = fp.stamp({ "content-type": "text/html" }, Math.random, bodyA);
+  const b1 = fp.stamp({ "content-type": "text/html" }, Math.random, bodyB);
+  assert.equal(a1.etag, a2.etag, "identical bodies get an identical ETag");
+  assert.notEqual(a1.etag, b1.etag, "a different body gets a different ETag");
+  assert.match(String(a1.etag), /^"[0-9a-f]{8}"$/, "ETag keeps the observed shape");
+  assert.notEqual(a1["x-request-id"], a2["x-request-id"], "x-request-id stays fresh per response");
+});

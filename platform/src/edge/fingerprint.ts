@@ -33,6 +33,23 @@ const FRESH = new Set(["set-cookie", "x-request-id", "x-correlation-id", "x-trac
 const HEX = "0123456789abcdef";
 const ALNUM = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
 
+// A deterministic PRNG seeded from a string (FNV-1a -> mulberry32). A value drawn from it is stable
+// for identical input and differs for different input. It seeds the ETag, which is a content
+// validator: a real route (and any cache) returns the same ETag for the same bytes, so regenerating
+// it per response is a decoy tell. The per-request ids stay on Math.random, since those do vary.
+function seededRng(seed: string): () => number {
+  let h = 2166136261 >>> 0;
+  for (let i = 0; i < seed.length; i++) { h ^= seed.charCodeAt(i); h = Math.imul(h, 16777619) >>> 0; }
+  let s = h >>> 0;
+  return () => {
+    s = (s + 0x6d2b79f5) >>> 0;
+    let t = s;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
 function lower(headers: Record<string, string | string[]>): Record<string, string> {
   const o: Record<string, string> = {};
   for (const [k, v] of Object.entries(headers)) o[k.toLowerCase()] = Array.isArray(v) ? (v[0] ?? "") : String(v);
@@ -97,14 +114,16 @@ export class Fingerprint {
   // Add every recurring header the given response lacks; never overwrite one already set. rnd lets a
   // caller make generation deterministic in a test; it defaults to Math.random so ids vary in
   // production the way a real backend's do.
-  stamp(headers: Record<string, string | string[]>, rnd: () => number = Math.random): Record<string, string | string[]> {
+  stamp(headers: Record<string, string | string[]>, rnd: () => number = Math.random, body?: string): Record<string, string | string[]> {
     const out: Record<string, string | string[]> = { ...headers };
     const present = new Set(Object.keys(out).map((k) => k.toLowerCase()));
     for (const name of this.recurring()) {
       if (present.has(name)) continue;
       if (FRESH.has(name)) {
         const s = this.sample.get(name);
-        if (s) out[name] = this.shaped(s, rnd);
+        // The ETag is derived from the body, so identical bodies get an identical ETag (a real
+        // cache's behaviour); the per-request ids keep varying. Without a body, fall back to rnd.
+        if (s) out[name] = this.shaped(s, name === "etag" && body !== undefined ? seededRng(body) : rnd);
         continue;
       }
       const v = this.majority(name);
