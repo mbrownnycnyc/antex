@@ -18,7 +18,7 @@
 // docs/HONEYPOT-EVASION.md and platform/src/edge/fingerprint.ts.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { createServer, type RequestListener, type Server } from "node:http";
+import { createServer, request, type RequestListener, type Server } from "node:http";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { createEdge } from "../src/edge/edge.ts";
@@ -279,4 +279,68 @@ test("an application that sends no Server header gets no invented fingerprint", 
   for (let i = 0; i < 6; i++) fp.observe({ "content-type": "text/html" });
   assert.deepEqual(fp.recurring(), [], "nothing recurred, so nothing is stamped");
   assert.deepEqual(fp.stamp({ "content-type": "text/plain" }), { "content-type": "text/plain" });
+});
+
+const PROBE = "SECPTX-HoneypotProbe/1.0"; // a detector's own probe UA; a client_fingerprint -> suspect
+
+// Raw GET so an arbitrary Host header can be sent (undici forbids overriding Host).
+function rawGet(base: string, path: string, headers: Record<string, string>): Promise<Exchange> {
+  const u = new URL(base + path);
+  return new Promise((resolve, reject) => {
+    const req = request({ hostname: u.hostname, port: u.port, path: u.pathname + u.search, method: "GET", headers }, (res) => {
+      const chunks: Buffer[] = [];
+      res.on("data", (c) => chunks.push(c as Buffer));
+      res.on("end", () => {
+        const h: Record<string, string> = {};
+        for (const [k, v] of Object.entries(res.headers)) h[k.toLowerCase()] = Array.isArray(v) ? v.join(", ") : String(v ?? "");
+        resolve({ method: "GET", path, status: res.statusCode ?? 0, headers: h, body: Buffer.concat(chunks).toString("utf8") });
+      });
+    });
+    req.on("error", reject);
+    req.end();
+  });
+}
+
+test("a honeypot-probe user agent is classified and answered without a probe-specific tell", async () => {
+  const h = await harness();
+  try {
+    const ip = "203.0.113.70";
+    for (const p of ["/", "/a", "/b", "/c", "/d"]) await grab(h.url, p, ip, BROWSER);
+    const browserHome = await grab(h.url, "/", ip, BROWSER);
+    const probeHome = await grab(h.url, "/", ip, PROBE);
+
+    // The probe is answered with the application's real status and mirrored identity, not an error
+    // or a redirect that only the probe UA would draw.
+    assert.equal(probeHome.status, 200, "probe UA gets the real 200, not a block");
+    assert.equal(probeHome.headers.server, "nginx/1.24.0 (Ubuntu)", "probe response mirrors the real Server");
+    assert.ok("x-request-id" in probeHome.headers, "probe response carries a backend identity header");
+    assert.doesNotMatch(probeHome.body, BOILERPLATE, "probe response carries no agent boilerplate");
+
+    // It is detected like any other scanner fingerprint: the suspect home carries the breadcrumb
+    // lure that a clean browser session does not. That difference is driven by classification, which
+    // every suspect client sees -- not by the probe UA specifically -- so it is not a probe tell.
+    assert.match(probeHome.body, /\/(internal\/backup-2026|purple-team-2026q4)/, "probe UA is treated as suspect");
+    assert.doesNotMatch(browserHome.body, /\/(internal\/backup-2026|purple-team-2026q4)/, "a clean browser session is not lured");
+    h.close();
+  } catch (e) { h.close(); throw e; }
+});
+
+test("an arbitrary Host is proxied to the one origin, and decoys are never served by path alone", async () => {
+  const h = await harness();
+  try {
+    // A random Host, as SECPTX's wildcard probe would send, reaches the same application -- the
+    // behaviour of an ordinary single-vhost reverse proxy, not a catch-all that fabricates a site
+    // for every name.
+    const wild = await rawGet(h.url, "/", { "user-agent": BROWSER, "x-forwarded-for": "203.0.113.80", host: `wildcard-probe-${Date.now()}.example.net` });
+    assert.equal(wild.status, 200, "arbitrary Host still reaches the origin");
+    assert.match(wild.body, /Ledger/, "it serves the one real application, not a host-specific fabrication");
+    assert.equal(wild.headers.server, "nginx/1.24.0 (Ubuntu)");
+
+    // A clean client asking for an unknown, non-sentinel path gets the origin's real 404 -- the
+    // edge does not fabricate a 200 for every guessed name (no path catch-all). (A sentinel path is
+    // different by design: requesting it is itself the hostile signal that earns the decoy.)
+    const guessClean = await grab(h.url, `/no-such-page-${Date.now()}`, "203.0.113.81", BROWSER);
+    assert.equal(guessClean.status, 404, "an unknown non-sentinel path is a real 404, not a fabricated page");
+    h.close();
+  } catch (e) { h.close(); throw e; }
 });

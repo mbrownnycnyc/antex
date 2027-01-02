@@ -39,13 +39,25 @@ const later = (ms: number, fn: () => void) => setTimeout(fn, ms).unref();
 type AuthCtx = { method: string; username: string; password?: string; key?: { algo: string; data: Buffer }; signature?: Buffer; accept(): void; reject(methods?: string[], partial?: boolean): void };
 type ShellOut = { stdout: string; stderr: string; exit_code: number; cwd?: string; hostname?: string };
 
+// The algorithm lists OpenSSH 8.9p1 (Ubuntu 22.04) offers in its KEXINIT, in its order, filtered to
+// what the ssh2 package implements. The HASSHServer fingerprint (md5 of kex;cipher;mac;compress) is
+// derived from exactly these, so keeping them in OpenSSH's order and free of any algorithm a stock
+// OpenSSH would not offer keeps ANTEX's SSH fingerprint as close to the real banner as ssh2 allows.
+// ssh2 cannot offer OpenSSH 8.9's first kex (sntrup761x25519-sha512@openssh.com), so an exact
+// HASSH byte-match is not possible; see docs/HONEYPOT-EVASION.md. A detector that knows the real
+// HASSH for a claimed OpenSSH version can still tell the two apart -- that check is ARTEX's to carry.
+export const OPENSSH_8_9_KEX = ["curve25519-sha256", "curve25519-sha256@libssh.org", "ecdh-sha2-nistp256", "ecdh-sha2-nistp384", "ecdh-sha2-nistp521", "diffie-hellman-group-exchange-sha256", "diffie-hellman-group16-sha512", "diffie-hellman-group18-sha512", "diffie-hellman-group14-sha256"];
+export const OPENSSH_8_9_HOSTKEY = ["rsa-sha2-512", "rsa-sha2-256", "ecdsa-sha2-nistp256", "ssh-ed25519"];
+export const OPENSSH_8_9_CIPHER = ["chacha20-poly1305@openssh.com", "aes128-ctr", "aes192-ctr", "aes256-ctr", "aes128-gcm@openssh.com", "aes256-gcm@openssh.com"];
+export const OPENSSH_8_9_HMAC = ["hmac-sha2-256-etm@openssh.com", "hmac-sha2-512-etm@openssh.com", "hmac-sha1-etm@openssh.com", "hmac-sha2-256", "hmac-sha2-512", "hmac-sha1"];
+export const OPENSSH_8_9_COMPRESS = ["none", "zlib@openssh.com"];
+
 export function sshServer(ctx: DeepCtx, ssh2: Ssh2, o: { hostKeyPem: string; hostKeys?: string[]; banner: string; engage: boolean; failDelayMs?: number; algorithms?: Record<string, string[]>; methods?: string[] }): TcpServer {
-  // The order of an OpenSSH server, as far as the ssh2 package knows the algorithms.
   const algorithms = o.algorithms ?? {
-    kex: ["curve25519-sha256", "curve25519-sha256@libssh.org", "ecdh-sha2-nistp256", "ecdh-sha2-nistp384", "ecdh-sha2-nistp521", "diffie-hellman-group-exchange-sha256", "diffie-hellman-group16-sha512", "diffie-hellman-group18-sha512", "diffie-hellman-group14-sha256"],
-    ...(o.hostKeys ? { serverHostKey: ["rsa-sha2-512", "rsa-sha2-256", "ecdsa-sha2-nistp256", "ssh-ed25519"] } : {}),
-    cipher: ["chacha20-poly1305@openssh.com", "aes128-ctr", "aes192-ctr", "aes256-ctr", "aes128-gcm@openssh.com", "aes256-gcm@openssh.com"],
-    hmac: ["hmac-sha2-256-etm@openssh.com", "hmac-sha2-512-etm@openssh.com", "hmac-sha1-etm@openssh.com", "hmac-sha2-256", "hmac-sha2-512", "hmac-sha1"], compress: ["none", "zlib@openssh.com"],
+    kex: [...OPENSSH_8_9_KEX],
+    ...(o.hostKeys ? { serverHostKey: [...OPENSSH_8_9_HOSTKEY] } : {}),
+    cipher: [...OPENSSH_8_9_CIPHER],
+    hmac: [...OPENSSH_8_9_HMAC], compress: [...OPENSSH_8_9_COMPRESS],
   };
   const ident = o.banner.replace(/^SSH-2\.0-/, "");
   const delay = o.failDelayMs ?? SSH_FAIL_DELAY_MS;

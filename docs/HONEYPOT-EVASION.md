@@ -54,6 +54,9 @@ matters most. Two classes of surface exist, and only the first must be indisting
 | LLM-written host: latency tracks body size | `traffic/llm_honeypot.go` | Web decoys are served synchronously; only heavy shell commands may be LLM-backed, and those are not plain web pages (engine `latency.ts`, E2) | `engine/src/latency.ts` | `engine/test/machine.test.ts` (latency classes) |
 | LLM-written host: text that orders AI agents around / vouches for security | `traffic/llm_honeypot.go` | No served string matches ARTEX's `agent_boilerplate` pattern or the named bait | narrative/sponge/edge literals | `honeypot_evasion.test.ts` |
 | LLM-written host: state contradicts itself between identical reads | `traffic/llm_honeypot.go` | The shadow world is seeded and persists writes, so repeated reads agree | `engine/src/state.ts`, `emulator.ts` | `engine/test/tells.test.ts` |
+| SSH fingerprint: library defaults / banner-vs-algorithm mismatch (HASSH) | Lupovis teardown, checklist "tell one story" | The decoy offers only real OpenSSH 8.9p1 algorithms, in OpenSSH's order, and the shipped banner names the same version; this keeps the server HASSH as close as `ssh2` allows (exact match is impossible -- see Limits) | `platform/src/decoys/sshd.ts` `OPENSSH_8_9_*` | `honeypot_ssh.test.ts` |
+| Honeypot-probe user agent (e.g. `SECPTX-HoneypotProbe/1.0`) | SECPTX probe | The probe UA is classified `suspect` like any scanner fingerprint, then answered with the app's real status and mirrored identity -- no block, redirect or tell that only the probe UA draws | `config/antex.local.yaml` `client_fingerprints`, `edge.ts` | `honeypot_evasion.test.ts` |
+| Wildcard / catch-all host (L7 analog of the wildcard-DNS probe) | SECPTX wildcard probe | An arbitrary Host reaches the one real origin (ordinary single-vhost reverse proxy), not a host-specific fabrication; an unknown non-sentinel path is a real 404, so there is no path catch-all | `edge.ts` | `honeypot_evasion.test.ts` |
 
 ## Strategic items (the article's "build a better decoy")
 
@@ -76,12 +79,16 @@ matters most. Two classes of surface exist, and only the first must be indisting
 
 ## Limits that remain
 
-- **SSH fingerprint.** The `ssh2` library lacks some OpenSSH key exchanges and does not announce host
-  keys after login, so a detailed HASSH fingerprint still does not match (`platform/README.md`).
-- **Wildcard DNS / search-engine labels.** SECPTX probes a random `artex-<n>-<n>` subdomain for
-  wildcard DNS, and CyberStrikeAI filters on ZoomEye/FOFA/Shodan honeypot labels. These are below
-  layer 7 and outside ANTEX's edge; they belong to how the decoy is placed and to GTFO detection, not
-  to ANTEX's served content.
+- **Exact SSH HASSH.** The offered algorithm set is now pinned to OpenSSH 8.9p1's and tested, but
+  `ssh2` cannot implement OpenSSH 8.9's first key exchange (`sntrup761x25519-sha512@openssh.com`) and
+  does not re-announce host keys after login, so the HASSH is close, not byte-identical. A detector
+  that knows the real HASSH for the claimed version can still distinguish the two; closing that needs
+  a real OpenSSH front or a wire-level proxy, not `ssh2`. That detector is exactly what we contribute
+  back to ARTEX (the co-evolution loop).
+- **Wildcard DNS / search-engine labels.** The L7 catch-all analog is handled (above), but SECPTX's
+  DNS-level random-subdomain probe, and CyberStrikeAI's ZoomEye/FOFA/Shodan honeypot-label filter,
+  are below layer 7 and outside ANTEX's edge; they belong to how the decoy is placed and to GTFO
+  detection, not to ANTEX's served content.
 - **Commercial / high-interaction detection.** The detectors' own authors concede static signatures
   are ineffective against products with no public fingerprint; ANTEX's value there is behavioural
   consistency, measured in the purple-team loop, not a promise of invisibility.

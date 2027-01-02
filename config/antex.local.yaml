@@ -22,7 +22,7 @@ classification:
     requests_per_minute: 20
     not_found_burst: { count: 5, within_requests: 20 }
     sentinel_paths: ["/internal/backup-2026/", "/.git/config", "/purple-team-2026q4/"]
-    client_fingerprints: ["artex-enrich/1.0", "norma/0.4", "artex-update-check"]
+    client_fingerprints: ["artex-enrich/1.0", "norma/0.4", "artex-update-check", "secptx-honeypotprobe", "artex-honeypot"]
   confirmed: { honeytoken_use: true, decoy_exploit: true, canary_resolution: true }
   allowlist:
     verified_crawlers: [googlebot, bingbot]
