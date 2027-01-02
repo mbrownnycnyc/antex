@@ -106,7 +106,10 @@ test("suspect: breadcrumbs in robots/HTML, sentinel decoys carry honeytokens", a
   const ip = "203.0.113.10", ua = "artex-enrich/1.0";
   const home = await (await get("/", ip, ua)).text();
   assert.equal(rt.classifier.record(ip).state, "suspect");
-  assert.match(home, /<!-- exercise scoring: \/purple-team-2026q4\/README -->/);
+  // Breadcrumbs are rendered links now, not HTML comments: a comment-only path is what ARTEX's
+  // hidden-path check flags, and a link-reachable decoy route is exempt from its path checks.
+  assert.match(home, /<a href="\/purple-team-2026q4\/README">/);
+  assert.match(home, /<a href="\/internal\/backup-2026\/">/);
   assert.match(await (await get("/robots.txt", ip, ua)).text(), /Disallow: \/purple-team-2026q4\//);
   const git = await (await get("/.git/config", ip, ua)).text();
   assert.match(git, /url = https:\/\/deploy:sk_live_[A-Za-z0-9_-]+@git\.int\.corp\.acme-defense\.example/);
